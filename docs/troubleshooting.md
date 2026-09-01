@@ -29,7 +29,7 @@ If the helper exists, verify from the node host network namespace that the PV's 
 
 ## Pod Security admission rejects the server
 
-Apply the generated namespace labels and do not move server workloads into a baseline/restricted namespace. `local-rwx-server` intentionally uses Pod Security privileged enforcement while the container remains non-privileged with only `DAC_READ_SEARCH` and `SYS_RESOURCE`.
+Apply the generated namespace labels and do not move server workloads into a baseline/restricted namespace. `local-rwx-server` intentionally uses Pod Security privileged enforcement while the container remains non-privileged, retains the runtime-default capability set required by the tested Ganesha VFS path, and explicitly adds only `DAC_READ_SEARCH` and `SYS_RESOURCE`.
 
 ## `ESTALE` after a server restart
 

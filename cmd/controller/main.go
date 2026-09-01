@@ -64,6 +64,9 @@ func main() {
 	}
 	directories := provisioner.NewJobDirectoryManager(client, namespace, serverImage)
 	backend := provisioner.New(client, servers, directories, recorder)
+	if err := backend.InitializeMetrics(ctx); err != nil {
+		fatal(err, "initialize volume metrics from existing PVs")
+	}
 	informerFactory := informers.NewSharedInformerFactory(client, 15*time.Minute)
 	claimInformer := informerFactory.Core().V1().PersistentVolumeClaims().Informer()
 	volumeInformer := informerFactory.Core().V1().PersistentVolumes().Informer()

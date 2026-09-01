@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
@@ -16,6 +17,8 @@ import (
 	clienttesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/record"
 	ext "sigs.k8s.io/sig-storage-lib-external-provisioner/v10/controller"
+
+	localmetrics "github.com/p10node/local-rwx/internal/metrics"
 )
 
 type fakeServer struct {
@@ -54,6 +57,22 @@ func (f *fakeDirectories) Ensure(context.Context, string, string, string, string
 func (f *fakeDirectories) Delete(context.Context, string, string, string, string, string, bool) error {
 	f.remove++
 	return nil
+}
+
+func TestInitializeMetricsRestoresManagedVolumesAfterRestart(t *testing.T) {
+	localmetrics.ResetForTest()
+	t.Cleanup(localmetrics.ResetForTest)
+	client := fake.NewSimpleClientset(
+		&corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "managed", Annotations: map[string]string{AnnotationProvisioner: ProvisionerName}}},
+		&corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "other"}},
+	)
+	p := New(client, &fakeServer{}, &fakeDirectories{}, record.NewFakeRecorder(10))
+	if err := p.InitializeMetrics(context.Background()); err != nil {
+		t.Fatalf("InitializeMetrics: %v", err)
+	}
+	if got := testutil.ToFloat64(localmetrics.Volumes.WithLabelValues("available")); got != 1 {
+		t.Fatalf("available volumes after restart = %v, want 1", got)
+	}
 }
 
 func TestProvisionCreatesImmutableNFSCoordinatesFromServiceClusterIP(t *testing.T) {

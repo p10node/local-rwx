@@ -42,9 +42,19 @@ func ForgetVolume(name string) {
 	}
 }
 
-func ResetForTest() {
+// ReplaceVolumeStates atomically rebuilds the process-local gauge after a
+// controller restart from the authoritative PV inventory.
+func ReplaceVolumeStates(next map[string]string) {
 	statesMu.Lock()
 	defer statesMu.Unlock()
-	states = map[string]string{}
 	Volumes.Reset()
+	states = make(map[string]string, len(next))
+	for name, state := range next {
+		states[name] = state
+		Volumes.WithLabelValues(state).Inc()
+	}
+}
+
+func ResetForTest() {
+	ReplaceVolumeStates(map[string]string{})
 }

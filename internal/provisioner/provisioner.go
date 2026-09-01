@@ -52,6 +52,26 @@ func New(client kubernetes.Interface, servers ServerEnsurer, directories Directo
 	return &Provisioner{client: client, servers: servers, directories: directories, recorder: recorder, now: time.Now}
 }
 
+func (p *Provisioner) InitializeMetrics(ctx context.Context) error {
+	volumes, err := p.client.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return fmt.Errorf("list PVs to initialize metrics: %w", err)
+	}
+	states := make(map[string]string)
+	for _, pv := range volumes.Items {
+		if pv.Annotations[AnnotationProvisioner] != ProvisionerName {
+			continue
+		}
+		state := "available"
+		if pv.DeletionTimestamp != nil {
+			state = "deleting"
+		}
+		states[pv.Name] = state
+	}
+	localmetrics.ReplaceVolumeStates(states)
+	return nil
+}
+
 func (p *Provisioner) Provision(ctx context.Context, options ext.ProvisionOptions) (*corev1.PersistentVolume, ext.ProvisioningState, error) {
 	started := time.Now()
 	defer func() { localmetrics.ProvisionLatency.Observe(time.Since(started).Seconds()) }()
