@@ -96,16 +96,16 @@ GANESHA_4K_LOAD_RSS=8440 kB
 
 fio raw percentiles:
 
-| path / placement | operation | p50 ns | p95 ns | p99 ns |
-|---|---:|---:|---:|---:|
-| NFS, data node | randread | 111104 | 154624 | 197632 |
-| NFS, data node | randwrite | 634880 | 1990656 | 2408448 |
-| NFS, remote node | randread | 123392 | 189440 | 325632 |
-| NFS, remote node | randwrite | 342016 | 1531904 | 2179072 |
-| plain hostPath, data node | randread | 42752 | 62720 | 91648 |
-| plain hostPath, data node | randwrite | 45312 | 74240 | 112128 |
-| plain hostPath, other worker | randread | 50944 | 87552 | 132096 |
-| plain hostPath, other worker | randwrite | 45312 | 78336 | 118272 |
+| path / placement             | operation | p50 ns |  p95 ns |  p99 ns |
+|------------------------------|----------:|-------:|--------:|--------:|
+| NFS, data node               |  randread | 111104 |  154624 |  197632 |
+| NFS, data node               | randwrite | 634880 | 1990656 | 2408448 |
+| NFS, remote node             |  randread | 123392 |  189440 |  325632 |
+| NFS, remote node             | randwrite | 342016 | 1531904 | 2179072 |
+| plain hostPath, data node    |  randread |  42752 |   62720 |   91648 |
+| plain hostPath, data node    | randwrite |  45312 |   74240 |  112128 |
+| plain hostPath, other worker |  randread |  50944 |   87552 |  132096 |
+| plain hostPath, other worker | randwrite |  45312 |   78336 |  118272 |
 
 The two hostPath rows use each kind worker's own local path. They are a per-node ceiling comparison, not a shared-volume test.
 
