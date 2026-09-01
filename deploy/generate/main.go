@@ -86,6 +86,9 @@ rules:
 - apiGroups: ["policy"]
   resources: ["poddisruptionbudgets"]
   verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+- apiGroups: ["networking.k8s.io"]
+  resources: ["networkpolicies"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
 - apiGroups: ["batch"]
   resources: ["jobs"]
   verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
@@ -162,6 +165,91 @@ parameters:
   path: /var/lib/local-rwx
   archiveOnDelete: "true"
   rootSquash: "true"
+  dirMode: "0777"
+mountOptions: ["nfsvers=4.1", "hard", "noatime", "nodiratime", "nconnect=4"]
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: local-rwx-hostpath
+provisioner: local-rwx.p10node.io/provisioner
+reclaimPolicy: Delete
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: false
+parameters:
+  mode: hostpath
+  path: /var/lib/local-rwx
+  archiveOnDelete: "true"
+  dirMode: "0777"
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: local-rwx-agent
+  namespace: local-rwx-server
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: local-rwx-agent
+rules:
+- apiGroups: [""]
+  resources: ["nodes"]
+  verbs: ["get", "update", "patch"]
+- apiGroups: [""]
+  resources: ["events"]
+  verbs: ["get", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: local-rwx-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: local-rwx-agent
+subjects:
+- kind: ServiceAccount
+  name: local-rwx-agent
+  namespace: local-rwx-server
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: local-rwx-agent
+  namespace: local-rwx-server
+  labels: {app.kubernetes.io/name: local-rwx-agent}
+spec:
+  selector:
+    matchLabels: {app.kubernetes.io/name: local-rwx-agent}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: local-rwx-agent}
+    spec:
+      serviceAccountName: local-rwx-agent
+      priorityClassName: system-node-critical
+      tolerations: [{operator: Exists}]
+      containers:
+      - name: agent
+        image: ghcr.io/p10node/local-rwx-controller:v0.1.0
+        imagePullPolicy: IfNotPresent
+        args: ["--agent", "--agent-host-root=/host", "--agent-listen=:8082"]
+        env:
+        - name: NODE_NAME
+          valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+        ports: [{name: metrics, containerPort: 8082, protocol: TCP}]
+        resources:
+          requests: {cpu: 5m, memory: 16Mi}
+        securityContext:
+          privileged: false
+          allowPrivilegeEscalation: false
+          capabilities: {drop: ["ALL"]}
+          seccompProfile: {type: RuntimeDefault}
+        volumeMounts:
+        - {name: host, mountPath: /host, readOnly: true}
+      volumes:
+      - name: host
+        hostPath: {path: /, type: Directory}
 ---
 # Node-originated NFS traffic reaches server pods with node source IPs. This
 # zero-config policy permits TCP/2049 from all node CIDRs; replace the ipBlock

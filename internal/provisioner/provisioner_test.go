@@ -22,12 +22,14 @@ import (
 )
 
 type fakeServer struct {
-	ip          string
-	calls       int
-	validations int
-	validateErr error
-	recoveries  int
-	recoveredIP string
+	ip               string
+	calls            int
+	validations      int
+	validateErr      error
+	recoveries       int
+	recoveredIP      string
+	dedicatedCreates int
+	dedicatedDeletes int
 }
 
 func (f *fakeServer) Ensure(context.Context, string, string, bool) (string, error) {
@@ -46,8 +48,19 @@ func (f *fakeServer) Recover(_ context.Context, _, _ string, _ bool, clusterIP s
 	return clusterIP, nil
 }
 
+func (f *fakeServer) EnsureDedicated(context.Context, string, string, bool, string) (string, uint16, error) {
+	f.dedicatedCreates++
+	return f.ip, 1234, nil
+}
+
+func (f *fakeServer) DeleteDedicated(context.Context, string) error {
+	f.dedicatedDeletes++
+	return nil
+}
+
 type fakeDirectories struct {
 	ensure, remove int
+	mode           string
 }
 
 func (f *fakeDirectories) Ensure(context.Context, string, string, string, string) error {
@@ -56,6 +69,18 @@ func (f *fakeDirectories) Ensure(context.Context, string, string, string, string
 }
 func (f *fakeDirectories) Delete(context.Context, string, string, string, string, string, bool) error {
 	f.remove++
+	return nil
+}
+
+func (f *fakeDirectories) EnsureMode(_ context.Context, _, _, _, _ string, mode string, _ uint32, _, _ int64) error {
+	f.ensure++
+	f.mode = mode
+	return nil
+}
+
+func (f *fakeDirectories) DeleteMode(_ context.Context, _, _, _, _ string, mode, _ string, _ bool) error {
+	f.remove++
+	f.mode = mode
 	return nil
 }
 
@@ -99,6 +124,76 @@ func TestProvisionCreatesImmutableNFSCoordinatesFromServiceClusterIP(t *testing.
 	}
 	if pv.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimDelete {
 		t.Fatalf("reclaim policy = %s", pv.Spec.PersistentVolumeReclaimPolicy)
+	}
+}
+
+func TestProvisionUsesExplicitSafeNFS41MountOptions(t *testing.T) {
+	client := fake.NewSimpleClientset(readyNodeForProvision("worker-a"))
+	p := New(client, &fakeServer{ip: "10.96.1.44"}, &fakeDirectories{}, record.NewFakeRecorder(20))
+	pv, _, err := p.Provision(context.Background(), ext.ProvisionOptions{PVName: "pvc-u", PVC: pvcForProvision("claim", "u"), StorageClass: &storagev1.StorageClass{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"nfsvers=4.1", "hard", "noatime", "nodiratime", "nconnect=4"}
+	if strings.Join(pv.Spec.MountOptions, ",") != strings.Join(want, ",") {
+		t.Fatalf("mount options=%v", pv.Spec.MountOptions)
+	}
+}
+
+func TestProvisionDedicatedUsesPVNameIdentityAndPerVolumeEndpoint(t *testing.T) {
+	server := &fakeServer{ip: "10.96.2.50"}
+	dirs := &fakeDirectories{}
+	p := New(fake.NewSimpleClientset(readyNodeForProvision("worker-a")), server, dirs, record.NewFakeRecorder(20))
+	pv, _, err := p.Provision(context.Background(), ext.ProvisionOptions{PVName: "pvc-pvc-uid", PVC: pvcForProvision("dedicated", "pvc-uid"), StorageClass: &storagev1.StorageClass{Parameters: map[string]string{"mode": "dedicated"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if server.dedicatedCreates != 1 || dirs.mode != "dedicated" {
+		t.Fatalf("dedicated calls: server=%d directory-mode=%q", server.dedicatedCreates, dirs.mode)
+	}
+	if pv.Spec.NFS == nil || pv.Spec.NFS.Server != server.ip || pv.Spec.NFS.Path != "/export" || pv.Annotations[AnnotationFSID] != "1234" || pv.Annotations[AnnotationMode] != "dedicated" {
+		t.Fatalf("dedicated PV=%#v", pv)
+	}
+	if err := p.Delete(context.Background(), pv); err != nil {
+		t.Fatal(err)
+	}
+	if server.dedicatedDeletes != 1 {
+		t.Fatalf("dedicated deletes=%d", server.dedicatedDeletes)
+	}
+}
+
+func TestProvisionHostpathCreatesLocalRWOWithoutNFS(t *testing.T) {
+	client := fake.NewSimpleClientset(readyNodeForProvision("worker-a"))
+	p := New(client, &fakeServer{ip: "10.96.1.44"}, &fakeDirectories{}, record.NewFakeRecorder(20))
+	pvc := pvcForProvision("db", "db-uid")
+	pvc.Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
+	pvc.Annotations = map[string]string{"volume.kubernetes.io/selected-node": "worker-a"}
+	pv, _, err := p.Provision(context.Background(), ext.ProvisionOptions{PVName: "pvc-db", PVC: pvc, StorageClass: &storagev1.StorageClass{Parameters: map[string]string{"mode": "hostpath"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pv.Spec.NFS != nil || pv.Spec.HostPath == nil {
+		t.Fatalf("source=%#v", pv.Spec.PersistentVolumeSource)
+	}
+	if pv.Spec.HostPath.Path != "/var/lib/local-rwx/hostpath/pvc-db-uid" {
+		t.Fatalf("path=%q", pv.Spec.HostPath.Path)
+	}
+	if pv.Spec.NodeAffinity == nil || len(pv.Spec.AccessModes) != 1 || pv.Spec.AccessModes[0] != corev1.ReadWriteOnce {
+		t.Fatalf("local PV shape=%#v", pv.Spec)
+	}
+}
+
+func TestKnownDatabaseOnNFSWarnsButStillProvisions(t *testing.T) {
+	recorder := record.NewFakeRecorder(20)
+	p := New(fake.NewSimpleClientset(readyNodeForProvision("worker-a")), &fakeServer{ip: "10.96.1.44"}, &fakeDirectories{}, recorder)
+	pvc := pvcForProvision("mongo", "u")
+	pvc.Labels = map[string]string{"app.kubernetes.io/name": "mongodb"}
+	if _, _, err := p.Provision(context.Background(), ext.ProvisionOptions{PVName: "pvc-u", PVC: pvc, StorageClass: &storagev1.StorageClass{}}); err != nil {
+		t.Fatal(err)
+	}
+	event := <-recorder.Events
+	if !strings.Contains(event, "Warning DatabaseOnNFS") || !strings.Contains(event, "local-rwx-hostpath") {
+		t.Fatalf("event=%q", event)
 	}
 }
 

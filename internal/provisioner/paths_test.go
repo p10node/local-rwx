@@ -26,6 +26,16 @@ func TestVolumePathsRejectEmptyOrRelativeRoot(t *testing.T) {
 	}
 }
 
+func TestDedicatedModeVolumePathPointsAtExportedDataDirectory(t *testing.T) {
+	host, export, err := ModeVolumePaths("/var/lib/local-rwx", "dedicated", types.UID("abcd"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if host != "/var/lib/local-rwx/dedicated/pvc-abcd/shared" || export != "/export" {
+		t.Fatalf("dedicated paths=(%q,%q)", host, export)
+	}
+}
+
 func TestArchiveNameIsStableSafeAndTimestamped(t *testing.T) {
 	got := ArchiveName("team-a", "cache.data", time.Date(2026, 9, 1, 12, 34, 56, 0, time.UTC))
 	want := "archived-team-a-cache.data-20260901T123456Z"
@@ -37,7 +47,7 @@ func TestArchiveNameIsStableSafeAndTimestamped(t *testing.T) {
 	}
 }
 
-func TestParseParametersDefaultsAndRejectsUnsupportedMode(t *testing.T) {
+func TestParseParametersSupportsAllModesAndOwnershipDefaults(t *testing.T) {
 	got, err := ParseParameters(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -45,7 +55,28 @@ func TestParseParametersDefaultsAndRejectsUnsupportedMode(t *testing.T) {
 	if got.Mode != "shared" || got.Path != "/var/lib/local-rwx" || !got.ArchiveOnDelete || !got.RootSquash {
 		t.Fatalf("unexpected defaults: %+v", got)
 	}
-	if _, err := ParseParameters(map[string]string{"mode": "dedicated"}); err == nil || !strings.Contains(err.Error(), "only mode=shared") {
-		t.Fatalf("unsupported mode error = %v", err)
+	if got.DirMode != 0o777 || got.UID != -1 || got.GID != -1 {
+		t.Fatalf("ownership defaults: %+v", got)
+	}
+	for _, mode := range []string{"shared", "dedicated", "hostpath"} {
+		got, err := ParseParameters(map[string]string{"mode": mode})
+		if err != nil || got.Mode != mode {
+			t.Fatalf("mode %s: %#v, %v", mode, got, err)
+		}
+	}
+}
+
+func TestParseParametersValidatesOwnership(t *testing.T) {
+	got, err := ParseParameters(map[string]string{"dirMode": "0750", "uid": "1000", "gid": "2000"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DirMode != 0o750 || got.UID != 1000 || got.GID != 2000 {
+		t.Fatalf("ownership = %#v", got)
+	}
+	for _, values := range []map[string]string{{"dirMode": "888"}, {"uid": "-2"}, {"gid": "who"}, {"mode": "other"}} {
+		if _, err := ParseParameters(values); err == nil {
+			t.Fatalf("accepted %#v", values)
+		}
 	}
 }
