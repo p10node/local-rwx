@@ -2,8 +2,6 @@ package nfs
 
 import (
 	"context"
-	"testing"
-
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
@@ -12,6 +10,8 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
+	"strings"
+	"testing"
 )
 
 func TestEnsureServerCreatesLoadBearingPinnedResources(t *testing.T) {
@@ -65,7 +65,8 @@ func assertDeploymentSafety(t *testing.T, dep *appsv1.Deployment, nodeName, host
 }
 
 func TestEnsureServerIsIdempotent(t *testing.T) {
-	_, ensurer, first := establishedEndpoint(t)
+	client, ensurer, first := establishedEndpoint(t)
+	client.ClearActions()
 	second, err := ensurer.Ensure(context.Background(), "worker-a", "/data", true)
 	if err != nil {
 		t.Fatal(err)
@@ -73,6 +74,7 @@ func TestEnsureServerIsIdempotent(t *testing.T) {
 	if first != second {
 		t.Fatalf("ClusterIP changed: %s -> %s", first, second)
 	}
+	assertNoMutatingActions(t, client)
 }
 
 func TestEnsureExistingServerDoesNotApplyImageDriftOnProvisioningPath(t *testing.T) {
@@ -101,6 +103,68 @@ func TestEnsureRejectsDriftedOrphanDeployment(t *testing.T) {
 	}
 	if _, err := ensurer.Ensure(context.Background(), "worker-a", "/data", true); err == nil {
 		t.Fatal("Ensure accepted annotation-preserving orphan Deployment drift")
+	}
+}
+
+func TestEnsureDoesNotRepairDriftedOrphanResources(t *testing.T) {
+	tests := map[string]func(t *testing.T, client *fake.Clientset){
+		"Service finalizer": func(t *testing.T, client *fake.Clientset) {
+			svc, err := client.CoreV1().Services("local-rwx-server").Get(context.Background(), ServerName("worker-a"), metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			svc.Finalizers = nil
+			if _, err := client.CoreV1().Services("local-rwx-server").Update(context.Background(), svc, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"PDB selector": func(t *testing.T, client *fake.Clientset) {
+			pdb, err := client.PolicyV1().PodDisruptionBudgets("local-rwx-server").Get(context.Background(), ServerName("worker-a"), metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pdb.Spec.Selector.MatchLabels["unmatched"] = "true"
+			if _, err := client.PolicyV1().PodDisruptionBudgets("local-rwx-server").Update(context.Background(), pdb, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	for name, drift := range tests {
+		t.Run(name, func(t *testing.T) {
+			client, ensurer, _ := establishedEndpoint(t)
+			drift(t, client)
+			client.ClearActions()
+			if _, err := ensurer.Ensure(context.Background(), "worker-a", "/data", true); err == nil || !strings.Contains(err.Error(), "--recover") {
+				t.Fatalf("Ensure() error=%v, want actionable --recover error", err)
+			}
+			assertNoMutatingActions(t, client)
+		})
+	}
+}
+
+func TestEnsureDoesNotCompletePartialOrphanEndpoint(t *testing.T) {
+	client, ensurer, _ := establishedEndpoint(t)
+	name := ServerName("worker-a")
+	if err := client.AppsV1().Deployments("local-rwx-server").Delete(context.Background(), name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.PolicyV1().PodDisruptionBudgets("local-rwx-server").Delete(context.Background(), name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	client.ClearActions()
+	if _, err := ensurer.Ensure(context.Background(), "worker-a", "/data", true); err == nil || !strings.Contains(err.Error(), "--recover") {
+		t.Fatalf("Ensure() error=%v, want actionable --recover error", err)
+	}
+	assertNoMutatingActions(t, client)
+}
+
+func assertNoMutatingActions(t *testing.T, client *fake.Clientset) {
+	t.Helper()
+	for _, action := range client.Actions() {
+		switch action.GetVerb() {
+		case "create", "update", "patch", "delete", "deletecollection":
+			t.Fatalf("Ensure performed mutating action %s %s", action.GetVerb(), action.GetResource().Resource)
+		}
 	}
 }
 

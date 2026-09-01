@@ -45,7 +45,7 @@ func ServerName(nodeName string) string {
 }
 
 func (e *Ensurer) Ensure(ctx context.Context, nodeName, hostPath string, rootSquash bool) (string, error) {
-	return e.ensure(ctx, nodeName, hostPath, rootSquash, "", false)
+	return e.ensureNormal(ctx, nodeName, hostPath, rootSquash)
 }
 
 // Validate checks an existing shared endpoint without mutating any
@@ -95,6 +95,40 @@ func (e *Ensurer) Recover(ctx context.Context, nodeName, hostPath string, rootSq
 	return e.ensure(ctx, nodeName, hostPath, rootSquash, clusterIP, true)
 }
 
+func (e *Ensurer) ensureNormal(ctx context.Context, nodeName, hostPath string, rootSquash bool) (string, error) {
+	name := ServerName(nodeName)
+	svc, svcErr := e.client.CoreV1().Services(e.namespace).Get(ctx, name, metav1.GetOptions{})
+	dep, depErr := e.client.AppsV1().Deployments(e.namespace).Get(ctx, name, metav1.GetOptions{})
+	pdb, pdbErr := e.client.PolicyV1().PodDisruptionBudgets(e.namespace).Get(ctx, name, metav1.GetOptions{})
+	for resource, err := range map[string]error{"Service": svcErr, "Deployment": depErr, "PodDisruptionBudget": pdbErr} {
+		if err != nil && !apierrors.IsNotFound(err) {
+			return "", fmt.Errorf("get NFS server %s %s: %w", resource, name, err)
+		}
+	}
+	existing := 0
+	for _, err := range []error{svcErr, depErr, pdbErr} {
+		if err == nil {
+			existing++
+		}
+	}
+	if existing == 0 {
+		return e.ensure(ctx, nodeName, hostPath, rootSquash, "", false)
+	}
+	if existing != 3 {
+		return "", fmt.Errorf("NFS endpoint %s is incomplete after interrupted provisioning; run the controller once with --recover before provisioning", name)
+	}
+	if err := validateService(svc, nodeName, hostPath, rootSquash, ""); err != nil {
+		return "", err
+	}
+	if err := validateDeployment(dep, nodeName, hostPath, rootSquash); err != nil {
+		return "", err
+	}
+	if err := validatePDB(pdb, name); err != nil {
+		return "", err
+	}
+	return svc.Spec.ClusterIP, nil
+}
+
 func (e *Ensurer) ensure(ctx context.Context, nodeName, hostPath string, rootSquash bool, requestedClusterIP string, reconcileExisting bool) (string, error) {
 	name := ServerName(nodeName)
 	labels := serverLabels(name)
@@ -108,6 +142,9 @@ func (e *Ensurer) ensure(ctx context.Context, nodeName, hostPath string, rootSqu
 		return "", fmt.Errorf("ensure load-bearing NFS Service: %w", err)
 	}
 	if !hasString(svc.Finalizers, ResourceFinalizer) {
+		if !reconcileExisting {
+			return "", fmt.Errorf("NFS Service %s is missing protection finalizer %s; run --recover before provisioning", name, ResourceFinalizer)
+		}
 		svc.Finalizers = append(svc.Finalizers, ResourceFinalizer)
 		if svc, err = e.client.CoreV1().Services(e.namespace).Update(ctx, svc, metav1.UpdateOptions{}); err != nil {
 			return "", fmt.Errorf("protect load-bearing NFS Service: %w", err)
@@ -119,7 +156,7 @@ func (e *Ensurer) ensure(ctx context.Context, nodeName, hostPath string, rootSqu
 	if err := e.ensureDeployment(ctx, name, labels, annotations, nodeName, hostPath, rootSquash, reconcileExisting); err != nil {
 		return "", err
 	}
-	if err := e.ensurePDB(ctx, name, labels); err != nil {
+	if err := e.ensurePDB(ctx, name, labels, reconcileExisting); err != nil {
 		return "", err
 	}
 	return svc.Spec.ClusterIP, nil
@@ -290,7 +327,7 @@ func safeServerSecurityContext(security *corev1.SecurityContext) bool {
 	return len(add) == 2 && add[0] == "DAC_READ_SEARCH" && add[1] == "SYS_RESOURCE"
 }
 
-func (e *Ensurer) ensurePDB(ctx context.Context, name string, labels map[string]string) error {
+func (e *Ensurer) ensurePDB(ctx context.Context, name string, labels map[string]string, reconcileExisting bool) error {
 	one := intstr.FromInt32(1)
 	pdb := &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: e.namespace, Labels: labels}, Spec: policyv1.PodDisruptionBudgetSpec{MinAvailable: &one, Selector: &metav1.LabelSelector{MatchLabels: labels}}}
 	existing, err := e.client.PolicyV1().PodDisruptionBudgets(e.namespace).Get(ctx, name, metav1.GetOptions{})
@@ -300,6 +337,9 @@ func (e *Ensurer) ensurePDB(ctx context.Context, name string, labels map[string]
 	}
 	if err != nil {
 		return fmt.Errorf("get NFS server PodDisruptionBudget: %w", err)
+	}
+	if !reconcileExisting {
+		return validatePDB(existing, name)
 	}
 	pdb.ResourceVersion = existing.ResourceVersion
 	_, err = e.client.PolicyV1().PodDisruptionBudgets(e.namespace).Update(ctx, pdb, metav1.UpdateOptions{})
