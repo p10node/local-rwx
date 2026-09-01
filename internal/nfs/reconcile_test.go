@@ -220,6 +220,9 @@ func TestValidateRejectsPodTemplateCoordinateDrift(t *testing.T) {
 			two := int32(2)
 			dep.Spec.Replicas = &two
 		},
+		"capability drop all": func(dep *appsv1.Deployment) {
+			dep.Spec.Template.Spec.Containers[0].SecurityContext.Capabilities.Drop = []corev1.Capability{"ALL"}
+		},
 	}
 	for name, drift := range tests {
 		t.Run(name, func(t *testing.T) {

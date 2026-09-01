@@ -324,7 +324,7 @@ func safeServerSecurityContext(security *corev1.SecurityContext) bool {
 		return false
 	}
 	add := security.Capabilities.Add
-	return len(add) == 2 && add[0] == "DAC_READ_SEARCH" && add[1] == "SYS_RESOURCE"
+	return len(security.Capabilities.Drop) == 0 && len(add) == 2 && add[0] == "DAC_READ_SEARCH" && add[1] == "SYS_RESOURCE"
 }
 
 func (e *Ensurer) ensurePDB(ctx context.Context, name string, labels map[string]string, reconcileExisting bool) error {
