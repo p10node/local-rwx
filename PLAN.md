@@ -242,10 +242,14 @@ not in a later polish milestone.
    Mitigation: a finalizer on the Service and the server Deployment, the allocated
    ClusterIP recorded in a PV annotation, and a documented `--recover` path that recreates
    the Service pinned to the same `spec.clusterIP`.
-3. **Pin a deterministic `fsid` per export**, derived from the PV UID. Ganesha generates
-   file handles from it; if it changes on restart or reschedule, live clients get
-   `ESTALE` and pods must be restarted. Deterministic fsid makes a server restart a pause,
-   not an outage.
+3. **Pin a stable `fsid` per export.** Ganesha generates file handles from it; if it changes
+   on restart or reschedule, live clients get `ESTALE` and pods must be restarted.
+   `dedicated` mode has one export per PV, so derive that FSID from the PV UID. `shared`
+   mode has one export for many PVs, so it must never derive the export identity from any
+   individual PV: generate the server export FSID once, persist it on the backing hostPath
+   beside recovery state, and reuse it across pod/Deployment reconstruction. PV UIDs identify
+   shared-mode subdirectories, not the shared export. A stable FSID makes a server restart a
+   pause, not an outage.
 4. **Persist Ganesha's NFSv4 recovery state** on the same hostPath (`.local-rwx/ganesha-recov/`).
    Without it the grace period cannot reclaim locks after a restart, and clients that held
    locks lose them.

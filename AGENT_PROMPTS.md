@@ -32,8 +32,10 @@ not a style issue:
    the host network namespace and cannot resolve cluster DNS.
 2. PV.spec.nfs is immutable, so the Service is load-bearing state. Put a finalizer on the
    Service and the server Deployment; record the ClusterIP in a PV annotation.
-3. Every export gets a deterministic fsid derived from the PV UID. A restart must not
-   produce ESTALE.
+3. Every export gets a stable fsid. Dedicated-mode FSIDs derive from the PV UID. Shared mode
+   has one export for many PVs, so generate its server FSID once and persist it on the backing
+   hostPath; never derive the shared export identity from one PV. A restart must not produce
+   ESTALE.
 4. Ganesha's NFSv4 recovery state persists on the backing hostPath.
 5. `shared` mode = ONE export + subdir per PVC. Provisioning must never reconfigure,
    reload, or restart Ganesha.
@@ -129,7 +131,8 @@ BEHAVIOUR:
 - Metrics endpoint with: volumes by state, provision/delete latency, reconcile errors.
 
 TESTS — required, and the e2e ones are what actually matter:
-- Unit tests for node selection, path building, fsid derivation, archive naming.
+- Unit tests for node selection, path building, dedicated fsid derivation, persisted shared
+  export fsid reuse, and archive naming.
 - test/e2e on kind, 3 nodes, asserting:
   * RWX PVC binds and two pods on different nodes share it
   * server restart -> no ESTALE, no pod restart needed (W0 check c, now automated)
