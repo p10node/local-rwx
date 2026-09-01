@@ -374,7 +374,7 @@ Go, `sigs.k8s.io/sig-storage-lib-external-provisioner/v10` + `controller-runtime
 
 **M0 — Spike (1–2d)**: ganesha container exporting hostPath, 2 pods on 2 nodes writing the same file in kind. Prove data path before writing a controller.
 
-**M1 — MVP v0.1.0 (1–2w)**: `mode=shared`, provision/delete + archive, **all seven correctness constraints from §5** (ClusterIP in PV, Service/Deployment finalizers, deterministic fsid, persisted recovery state, single export + subdir, pinned server + PDB, NetworkPolicy example), all-in-one manifest, README with the 3-box comparison, e2e in kind incl. a server-restart test that asserts no `ESTALE`.
+**M1 — MVP v0.1.0 (1–2w)**: `mode=shared`, provision/delete + archive, **all seven correctness constraints from §5** (ClusterIP in PV, Service/Deployment finalizers, stable persisted shared-export fsid, persisted recovery state, single export + subdir, pinned server + PDB, NetworkPolicy example), all-in-one manifest, README with the 3-box comparison, e2e in kind incl. a server-restart test that asserts no `ESTALE`.
 
 **M2 — v0.2.0**: `mode=dedicated`, node selection + affinity, preflight agent, **`mode=hostpath` (RWO node-local, §4)**, Helm chart, kustomize, multi-arch release, metrics (`/metrics`: volumes, bytes, mount errors).
 
