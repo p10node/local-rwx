@@ -27,6 +27,13 @@ esac
 
 chmod 0777 /export /export/shared
 ln -sf /proc/mounts /etc/mtab
-sed "s/{{FSID}}/${fsid}/g" /etc/ganesha/ganesha.conf.template > /run/ganesha/ganesha.conf
+squash=Root_Squash
+case "${LOCAL_RWX_ROOT_SQUASH:-true}" in
+  true) ;;
+  false) squash=No_Root_Squash ;;
+  *) echo "LOCAL_RWX_ROOT_SQUASH must be true or false" >&2; exit 64 ;;
+esac
+sed -e "s/{{FSID}}/${fsid}/g" -e "s/{{SQUASH}}/${squash}/g" \
+  /etc/ganesha/ganesha.conf.template > /run/ganesha/ganesha.conf
 
 exec /usr/bin/ganesha.nfsd -F -L STDOUT -f /run/ganesha/ganesha.conf

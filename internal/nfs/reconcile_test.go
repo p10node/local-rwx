@@ -1,0 +1,119 @@
+package nfs
+
+import (
+	"context"
+	"testing"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
+)
+
+func TestEnsureServerCreatesLoadBearingPinnedResources(t *testing.T) {
+	client := fakeWithServiceIPs()
+	ensurer := NewEnsurer(client, "local-rwx-server", "server:test")
+	ip, err := ensurer.Ensure(context.Background(), "worker-a", "/var/lib/local-rwx", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ip == "" {
+		t.Fatal("Ensure returned empty ClusterIP")
+	}
+	name := ServerName("worker-a")
+	svc, _ := client.CoreV1().Services("local-rwx-server").Get(context.Background(), name, metav1.GetOptions{})
+	if !contains(svc.Finalizers, ResourceFinalizer) || len(svc.Spec.Ports) != 1 || svc.Spec.Ports[0].Port != 2049 || svc.Spec.Ports[0].Protocol != corev1.ProtocolTCP {
+		t.Fatalf("unsafe service: %#v", svc)
+	}
+	dep, _ := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), name, metav1.GetOptions{})
+	assertDeploymentSafety(t, dep, "worker-a", "/var/lib/local-rwx")
+	pdb, err := client.PolicyV1().PodDisruptionBudgets("local-rwx-server").Get(context.Background(), name, metav1.GetOptions{})
+	if err != nil || pdb.Spec.MinAvailable == nil || pdb.Spec.MinAvailable.IntValue() != 1 {
+		t.Fatalf("PDB missing or unsafe: %#v, %v", pdb, err)
+	}
+}
+
+func assertDeploymentSafety(t *testing.T, dep *appsv1.Deployment, nodeName, hostPath string) {
+	t.Helper()
+	if dep == nil || !contains(dep.Finalizers, ResourceFinalizer) {
+		t.Fatalf("deployment finalizer missing: %#v", dep)
+	}
+	pod := dep.Spec.Template.Spec
+	if pod.PriorityClassName != "system-cluster-critical" || pod.Affinity == nil || pod.Affinity.NodeAffinity == nil {
+		t.Fatalf("pod is not protected/pinned: %#v", pod)
+	}
+	container := pod.Containers[0]
+	if container.SecurityContext == nil || container.SecurityContext.Privileged == nil || *container.SecurityContext.Privileged || container.SecurityContext.AllowPrivilegeEscalation == nil || *container.SecurityContext.AllowPrivilegeEscalation {
+		t.Fatalf("container privilege settings unsafe: %#v", container.SecurityContext)
+	}
+	gotCaps := container.SecurityContext.Capabilities.Add
+	if len(gotCaps) != 2 || gotCaps[0] != "DAC_READ_SEARCH" || gotCaps[1] != "SYS_RESOURCE" {
+		t.Fatalf("capabilities = %v", gotCaps)
+	}
+	if pod.Volumes[0].HostPath == nil || pod.Volumes[0].HostPath.Path != hostPath {
+		t.Fatalf("hostPath = %#v", pod.Volumes)
+	}
+}
+
+func TestEnsureServerIsIdempotent(t *testing.T) {
+	client := fakeWithServiceIPs()
+	ensurer := NewEnsurer(client, "local-rwx-server", "server:test")
+	first, err := ensurer.Ensure(context.Background(), "worker-a", "/data", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := ensurer.Ensure(context.Background(), "worker-a", "/data", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != second {
+		t.Fatalf("ClusterIP changed: %s -> %s", first, second)
+	}
+}
+
+func TestRecoverServerPinsTheRecordedClusterIP(t *testing.T) {
+	client := fakeWithServiceIPs()
+	ensurer := NewEnsurer(client, "local-rwx-server", "server:test")
+
+	ip, err := ensurer.Recover(context.Background(), "worker-a", "/data", true, "10.96.9.9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ip != "10.96.9.9" {
+		t.Fatalf("Recover() ClusterIP = %q, want recorded address", ip)
+	}
+	svc, err := client.CoreV1().Services("local-rwx-server").Get(context.Background(), ServerName("worker-a"), metav1.GetOptions{})
+	if err != nil || svc.Spec.ClusterIP != "10.96.9.9" {
+		t.Fatalf("recovered Service = %#v, %v", svc, err)
+	}
+}
+
+func contains(values []string, wanted string) bool {
+	for _, value := range values {
+		if value == wanted {
+			return true
+		}
+	}
+	return false
+}
+
+var _ = policyv1.PodDisruptionBudget{}
+
+func fakeWithServiceIPs() *fake.Clientset {
+	client := fake.NewSimpleClientset()
+	client.PrependReactor("create", "services", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		create := action.(clienttesting.CreateAction)
+		svc := create.GetObject().(*corev1.Service).DeepCopy()
+		if svc.Spec.ClusterIP == "" {
+			svc.Spec.ClusterIP = "10.96.1.44"
+		}
+		if err := client.Tracker().Create(corev1.SchemeGroupVersion.WithResource("services"), svc, svc.Namespace); err != nil {
+			return true, nil, err
+		}
+		return true, svc, nil
+	})
+	return client
+}
