@@ -65,12 +65,7 @@ func assertDeploymentSafety(t *testing.T, dep *appsv1.Deployment, nodeName, host
 }
 
 func TestEnsureServerIsIdempotent(t *testing.T) {
-	client := fakeWithServiceIPs()
-	ensurer := NewEnsurer(client, "local-rwx-server", "server:test")
-	first, err := ensurer.Ensure(context.Background(), "worker-a", "/data", true)
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, ensurer, first := establishedEndpoint(t)
 	second, err := ensurer.Ensure(context.Background(), "worker-a", "/data", true)
 	if err != nil {
 		t.Fatal(err)
@@ -81,11 +76,8 @@ func TestEnsureServerIsIdempotent(t *testing.T) {
 }
 
 func TestEnsureExistingServerDoesNotApplyImageDriftOnProvisioningPath(t *testing.T) {
-	client := fakeWithServiceIPs()
-	if _, err := NewEnsurer(client, "local-rwx-server", "server:old").Ensure(context.Background(), "worker-a", "/data", true); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := NewEnsurer(client, "local-rwx-server", "server:new").Ensure(context.Background(), "worker-a", "/data", true); err != nil {
+	client, _, ip := establishedEndpointWithImage(t, "server:old")
+	if err := NewEnsurer(client, "local-rwx-server", "server:new").Validate(context.Background(), "worker-a", "/data", true, ip); err != nil {
 		t.Fatal(err)
 	}
 	dep, err := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), ServerName("worker-a"), metav1.GetOptions{})
@@ -93,7 +85,22 @@ func TestEnsureExistingServerDoesNotApplyImageDriftOnProvisioningPath(t *testing
 		t.Fatal(err)
 	}
 	if got := dep.Spec.Template.Spec.Containers[0].Image; got != "server:old" {
-		t.Fatalf("existing server image=%q after PVC hot-path Ensure, want server:old", got)
+		t.Fatalf("existing server image=%q after PVC hot-path Validate, want server:old", got)
+	}
+}
+
+func TestEnsureRejectsDriftedOrphanDeployment(t *testing.T) {
+	client, ensurer, _ := establishedEndpoint(t)
+	dep, err := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), ServerName("worker-a"), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dep.Spec.Template.Spec.Volumes[0].HostPath.Path = "/wrong"
+	if _, err := client.AppsV1().Deployments("local-rwx-server").Update(context.Background(), dep, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ensurer.Ensure(context.Background(), "worker-a", "/data", true); err == nil {
+		t.Fatal("Ensure accepted annotation-preserving orphan Deployment drift")
 	}
 }
 
@@ -194,9 +201,13 @@ func TestValidateRejectsUnavailableDeploymentAndUnsafePDB(t *testing.T) {
 }
 
 func establishedEndpoint(t *testing.T) (*fake.Clientset, *Ensurer, string) {
+	return establishedEndpointWithImage(t, "server:test")
+}
+
+func establishedEndpointWithImage(t *testing.T, image string) (*fake.Clientset, *Ensurer, string) {
 	t.Helper()
 	client := fakeWithServiceIPs()
-	ensurer := NewEnsurer(client, "local-rwx-server", "server:test")
+	ensurer := NewEnsurer(client, "local-rwx-server", image)
 	ip, err := ensurer.Ensure(context.Background(), "worker-a", "/data", true)
 	if err != nil {
 		t.Fatal(err)

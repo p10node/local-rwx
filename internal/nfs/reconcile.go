@@ -142,7 +142,7 @@ func (e *Ensurer) ensureDeployment(ctx context.Context, name string, labels, ann
 		return fmt.Errorf("NFS server Deployment %s is marked for deletion; restore it or remove its finalizer only after all referencing PVs are gone", name)
 	}
 	if !reconcileExisting {
-		return nil
+		return validateDeployment(existing, nodeName, hostPath, rootSquash)
 	}
 	dep.ResourceVersion = existing.ResourceVersion
 	_, err = e.client.AppsV1().Deployments(e.namespace).Update(ctx, dep, metav1.UpdateOptions{})
