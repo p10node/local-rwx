@@ -97,7 +97,7 @@ func (e *Ensurer) Recover(ctx context.Context, nodeName, hostPath string, rootSq
 
 func (e *Ensurer) ensure(ctx context.Context, nodeName, hostPath string, rootSquash bool, requestedClusterIP string, reconcileExisting bool) (string, error) {
 	name := ServerName(nodeName)
-	labels := map[string]string{"app.kubernetes.io/name": "local-rwx-server", "local-rwx.p10node.io/server": name}
+	labels := serverLabels(name)
 	annotations := map[string]string{AnnotationNode: nodeName, AnnotationPath: hostPath, AnnotationSquash: fmt.Sprint(rootSquash)}
 
 	svc, err := e.client.CoreV1().Services(e.namespace).Get(ctx, name, metav1.GetOptions{})
@@ -168,7 +168,7 @@ func validateService(svc *corev1.Service, nodeName, hostPath string, rootSquash 
 	if len(svc.Spec.Ports) != 1 || svc.Spec.Ports[0].Protocol != corev1.ProtocolTCP || svc.Spec.Ports[0].Port != 2049 || svc.Spec.Ports[0].TargetPort != intstr.FromInt32(2049) {
 		return fmt.Errorf("NFS Service %s no longer exposes only TCP 2049; run --recover after restoring safe endpoint settings", svc.Name)
 	}
-	if svc.Spec.Selector["local-rwx.p10node.io/server"] != svc.Name {
+	if !sameStringMap(svc.Spec.Selector, serverLabels(svc.Name)) {
 		return fmt.Errorf("NFS Service %s selector no longer targets its pinned server; run --recover before provisioning", svc.Name)
 	}
 	return nil
@@ -205,14 +205,37 @@ func validateDeployment(dep *appsv1.Deployment, nodeName, hostPath string, rootS
 	if dep.Status.AvailableReplicas < 1 {
 		return fmt.Errorf("NFS server Deployment %s has no available replica; restore the server before provisioning", name)
 	}
+	if dep.Spec.Replicas == nil || *dep.Spec.Replicas != 1 || dep.Spec.Strategy.Type != appsv1.RecreateDeploymentStrategyType {
+		return fmt.Errorf("NFS server Deployment %s must retain one replica with Recreate strategy; run --recover before provisioning", name)
+	}
+	expectedLabels := serverLabels(name)
+	if !sameStringMap(dep.Spec.Template.Labels, expectedLabels) || dep.Spec.Selector == nil || len(dep.Spec.Selector.MatchExpressions) != 0 || !sameStringMap(dep.Spec.Selector.MatchLabels, expectedLabels) {
+		return fmt.Errorf("NFS server Deployment %s labels or selector no longer target its pinned pod; run --recover before provisioning", name)
+	}
 	return nil
 }
 
 func validatePDB(pdb *policyv1.PodDisruptionBudget, serverName string) error {
-	if pdb.DeletionTimestamp != nil || pdb.Spec.MinAvailable == nil || pdb.Spec.MinAvailable.IntValue() != 1 || pdb.Spec.Selector == nil || pdb.Spec.Selector.MatchLabels["local-rwx.p10node.io/server"] != serverName {
+	if pdb.DeletionTimestamp != nil || pdb.Spec.MinAvailable == nil || pdb.Spec.MinAvailable.IntValue() != 1 || pdb.Spec.Selector == nil || len(pdb.Spec.Selector.MatchExpressions) != 0 || !sameStringMap(pdb.Spec.Selector.MatchLabels, serverLabels(serverName)) {
 		return fmt.Errorf("NFS server PodDisruptionBudget %s no longer protects one pinned server replica; run --recover before provisioning", pdb.Name)
 	}
 	return nil
+}
+
+func serverLabels(name string) map[string]string {
+	return map[string]string{"app.kubernetes.io/name": "local-rwx-server", "local-rwx.p10node.io/server": name}
+}
+
+func sameStringMap(actual, expected map[string]string) bool {
+	if len(actual) != len(expected) {
+		return false
+	}
+	for key, value := range expected {
+		if actual[key] != value {
+			return false
+		}
+	}
+	return true
 }
 
 func isPinnedToNode(affinity *corev1.Affinity, nodeName string) bool {

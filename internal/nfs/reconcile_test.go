@@ -149,6 +149,13 @@ func TestValidateRejectsPodTemplateCoordinateDrift(t *testing.T) {
 		"root squash": func(dep *appsv1.Deployment) {
 			dep.Spec.Template.Spec.Containers[0].Env[0].Value = "false"
 		},
+		"pod labels": func(dep *appsv1.Deployment) {
+			dep.Spec.Template.Labels["unmatched"] = "true"
+		},
+		"replica count": func(dep *appsv1.Deployment) {
+			two := int32(2)
+			dep.Spec.Replicas = &two
+		},
 	}
 	for name, drift := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -196,6 +203,37 @@ func TestValidateRejectsUnavailableDeploymentAndUnsafePDB(t *testing.T) {
 		}
 		if err := ensurer.Validate(context.Background(), "worker-a", "/data", true, ip); err == nil {
 			t.Fatal("Validate accepted unsafe PodDisruptionBudget")
+		}
+	})
+}
+
+func TestValidateRejectsUnmatchedEndpointSelectors(t *testing.T) {
+	t.Run("Service", func(t *testing.T) {
+		client, ensurer, ip := establishedEndpoint(t)
+		svc, err := client.CoreV1().Services("local-rwx-server").Get(context.Background(), ServerName("worker-a"), metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc.Spec.Selector["unmatched"] = "true"
+		if _, err := client.CoreV1().Services("local-rwx-server").Update(context.Background(), svc, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := ensurer.Validate(context.Background(), "worker-a", "/data", true, ip); err == nil {
+			t.Fatal("Validate accepted Service selector that matches no server pod")
+		}
+	})
+	t.Run("PDB", func(t *testing.T) {
+		client, ensurer, ip := establishedEndpoint(t)
+		pdb, err := client.PolicyV1().PodDisruptionBudgets("local-rwx-server").Get(context.Background(), ServerName("worker-a"), metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pdb.Spec.Selector.MatchLabels["unmatched"] = "true"
+		if _, err := client.PolicyV1().PodDisruptionBudgets("local-rwx-server").Update(context.Background(), pdb, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := ensurer.Validate(context.Background(), "worker-a", "/data", true, ip); err == nil {
+			t.Fatal("Validate accepted PDB selector that matches no server pod")
 		}
 	})
 }
