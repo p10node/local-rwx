@@ -1,0 +1,91 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: consumer-a
+  namespace: local-rwx-spike
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: consumer-a}
+  template:
+    metadata:
+      labels: {app: consumer-a}
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: local-rwx-spike-worker
+      containers:
+        - name: consumer
+          image: local-rwx-tools:spike
+          imagePullPolicy: Never
+          command: ["/bin/sh", "-c", "sleep infinity"]
+          volumeMounts:
+            - {name: shared, mountPath: /shared}
+      volumes:
+        - name: shared
+          persistentVolumeClaim: {claimName: shared}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: consumer-b
+  namespace: local-rwx-spike
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: consumer-b}
+  template:
+    metadata:
+      labels: {app: consumer-b}
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: local-rwx-spike-worker2
+      containers:
+        - name: consumer
+          image: local-rwx-tools:spike
+          imagePullPolicy: Never
+          command: ["/bin/sh", "-c", "sleep infinity"]
+          volumeMounts:
+            - {name: shared, mountPath: /shared}
+      volumes:
+        - name: shared
+          persistentVolumeClaim: {claimName: shared}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: hostpath-data-node
+  namespace: local-rwx-spike
+spec:
+  nodeSelector:
+    kubernetes.io/hostname: local-rwx-spike-worker
+  restartPolicy: Never
+  containers:
+    - name: tools
+      image: local-rwx-tools:spike
+      imagePullPolicy: Never
+      command: ["/bin/sh", "-c", "sleep infinity"]
+      volumeMounts:
+        - {name: ceiling, mountPath: /ceiling}
+  volumes:
+    - name: ceiling
+      hostPath: {path: /var/lib/local-rwx-hostpath-ceiling, type: DirectoryOrCreate}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: hostpath-remote-node
+  namespace: local-rwx-spike
+spec:
+  nodeSelector:
+    kubernetes.io/hostname: local-rwx-spike-worker2
+  restartPolicy: Never
+  containers:
+    - name: tools
+      image: local-rwx-tools:spike
+      imagePullPolicy: Never
+      command: ["/bin/sh", "-c", "sleep infinity"]
+      volumeMounts:
+        - {name: ceiling, mountPath: /ceiling}
+  volumes:
+    - name: ceiling
+      hostPath: {path: /var/lib/local-rwx-hostpath-ceiling, type: DirectoryOrCreate}
