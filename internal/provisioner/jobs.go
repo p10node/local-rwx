@@ -3,6 +3,7 @@ package provisioner
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -25,17 +26,47 @@ func NewJobDirectoryManager(client kubernetes.Interface, namespace, image string
 }
 
 func (m *JobDirectoryManager) Ensure(ctx context.Context, operation, nodeName, rootPath, pvcUID string) error {
-	path := "/data/shared/pvc-" + safeName(pvcUID)
-	return m.run(ctx, operation+"-mkdir", nodeName, rootPath, []string{"set -eu; mkdir -p -- \"$1\"; chmod 0777 -- \"$1\"", path})
+	return m.EnsureMode(ctx, operation, nodeName, rootPath, pvcUID, "shared", 0o777, -1, -1)
+}
+
+func (m *JobDirectoryManager) EnsureMode(ctx context.Context, operation, nodeName, rootPath, pvcUID, mode string, dirMode uint32, uid, gid int64) error {
+	path := modeEnsureDataPath(mode, pvcUID)
+	owner := ""
+	switch {
+	case uid >= 0 && gid >= 0:
+		owner = "chown " + strconv.FormatInt(uid, 10) + ":" + strconv.FormatInt(gid, 10) + " -- \"$1\"; "
+	case uid >= 0:
+		owner = "chown " + strconv.FormatInt(uid, 10) + " -- \"$1\"; "
+	case gid >= 0:
+		owner = "chgrp " + strconv.FormatInt(gid, 10) + " -- \"$1\"; "
+	}
+	command := fmt.Sprintf("set -eu; mkdir -p -- \"$1\"; chmod %04o -- \"$1\"; %s", dirMode, owner)
+	return m.run(ctx, operation+"-mkdir", nodeName, rootPath, []string{command, path})
 }
 
 func (m *JobDirectoryManager) Delete(ctx context.Context, operation, nodeName, rootPath, pvcUID, archiveName string, archive bool) error {
-	source := "/data/shared/pvc-" + safeName(pvcUID)
+	return m.DeleteMode(ctx, operation, nodeName, rootPath, pvcUID, "shared", archiveName, archive)
+}
+
+func (m *JobDirectoryManager) DeleteMode(ctx context.Context, operation, nodeName, rootPath, pvcUID, mode, archiveName string, archive bool) error {
+	source := modeVolumeRootPath(mode, pvcUID)
 	if archive {
 		destination := "/data/" + safeName(archiveName)
 		return m.run(ctx, operation+"-archive", nodeName, rootPath, []string{"set -eu; if [ -e \"$1\" ]; then test ! -e \"$2\"; mv -- \"$1\" \"$2\"; fi", source, destination})
 	}
 	return m.run(ctx, operation+"-remove", nodeName, rootPath, []string{"set -eu; rm -rf -- \"$1\"", source})
+}
+
+func modeEnsureDataPath(mode, pvcUID string) string {
+	root := modeVolumeRootPath(mode, pvcUID)
+	if mode == "dedicated" {
+		return root + "/shared"
+	}
+	return root
+}
+
+func modeVolumeRootPath(mode, pvcUID string) string {
+	return "/data/" + mode + "/pvc-" + safeName(pvcUID)
 }
 
 func (m *JobDirectoryManager) run(ctx context.Context, rawName, nodeName, rootPath string, commandArgs []string) error {

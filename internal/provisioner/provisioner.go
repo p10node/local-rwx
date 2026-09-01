@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -28,6 +29,8 @@ const (
 	AnnotationClaimName      = AnnotationPrefix + "claim-name"
 	AnnotationArchive        = AnnotationPrefix + "archive-on-delete"
 	AnnotationRootSquash     = AnnotationPrefix + "root-squash"
+	AnnotationMode           = AnnotationPrefix + "mode"
+	AnnotationFSID           = AnnotationPrefix + "fsid"
 )
 
 type ServerEnsurer interface {
@@ -35,9 +38,19 @@ type ServerEnsurer interface {
 	Validate(context.Context, string, string, bool, string) error
 }
 
+type dedicatedServerEnsurer interface {
+	EnsureDedicated(context.Context, string, string, bool, string) (string, uint16, error)
+	DeleteDedicated(context.Context, string) error
+}
+
 type DirectoryManager interface {
 	Ensure(context.Context, string, string, string, string) error
 	Delete(context.Context, string, string, string, string, string, bool) error
+}
+
+type modeDirectoryManager interface {
+	EnsureMode(context.Context, string, string, string, string, string, uint32, int64, int64) error
+	DeleteMode(context.Context, string, string, string, string, string, string, bool) error
 }
 
 type Provisioner struct {
@@ -82,8 +95,15 @@ func (p *Provisioner) Provision(ctx context.Context, options ext.ProvisionOption
 	if err != nil {
 		return p.provisionFailure(options.PVC, "InvalidStorageClass", err)
 	}
-	if !containsAccessMode(options.PVC.Spec.AccessModes, corev1.ReadWriteMany) {
-		return p.provisionFailure(options.PVC, "UnsupportedAccessMode", fmt.Errorf("local-rwx shared mode requires ReadWriteMany; add ReadWriteMany to the PVC accessModes"))
+	if params.Mode == "hostpath" {
+		if len(options.PVC.Spec.AccessModes) != 1 || !containsAccessMode(options.PVC.Spec.AccessModes, corev1.ReadWriteOnce) {
+			return p.provisionFailure(options.PVC, "UnsupportedAccessMode", fmt.Errorf("local-rwx hostpath mode requires ReadWriteOnce; set the PVC accessModes to ReadWriteOnce"))
+		}
+	} else if !containsAccessMode(options.PVC.Spec.AccessModes, corev1.ReadWriteMany) {
+		return p.provisionFailure(options.PVC, "UnsupportedAccessMode", fmt.Errorf("local-rwx %s mode requires ReadWriteMany; add ReadWriteMany to the PVC accessModes", params.Mode))
+	}
+	if params.Mode != "hostpath" && knownDatabase(options.PVC.Labels["app.kubernetes.io/name"]) {
+		p.recorder.Eventf(options.PVC, corev1.EventTypeWarning, "DatabaseOnNFS", "Database %s is unsafe on NFS; use StorageClass local-rwx-hostpath (ReadWriteOnce) instead. This is an advisory hint; provisioning continues.", options.PVC.Labels["app.kubernetes.io/name"])
 	}
 	nodes, err := p.client.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
@@ -97,36 +117,68 @@ func (p *Provisioner) Provision(ctx context.Context, options ext.ProvisionOption
 	if err != nil {
 		return p.provisionFailure(options.PVC, "NoStorageNode", err)
 	}
+
 	clusterIP := ""
-	if endpoint, found := endpoints[chosen.Name]; found {
-		if endpoint.rootPath != params.Path || endpoint.rootSquash != params.RootSquash {
-			return p.provisionFailure(options.PVC, "ServerUnavailable", fmt.Errorf("existing NFS endpoint on node %s uses path %s and rootSquash=%t; use matching immutable shared settings", chosen.Name, endpoint.rootPath, endpoint.rootSquash))
+	fsid := uint16(0)
+	switch params.Mode {
+	case "shared":
+		if endpoint, found := endpoints[chosen.Name]; found {
+			if endpoint.rootPath != params.Path || endpoint.rootSquash != params.RootSquash {
+				return p.provisionFailure(options.PVC, "ServerUnavailable", fmt.Errorf("existing NFS endpoint on node %s uses path %s and rootSquash=%t; use matching immutable shared settings", chosen.Name, endpoint.rootPath, endpoint.rootSquash))
+			}
+			if err := p.servers.Validate(ctx, chosen.Name, params.Path, params.RootSquash, endpoint.clusterIP); err != nil {
+				return p.provisionFailure(options.PVC, "ServerUnavailable", fmt.Errorf("cannot validate immutable NFS endpoint on node %s: %w", chosen.Name, err))
+			}
+			clusterIP = endpoint.clusterIP
+		} else {
+			clusterIP, err = p.servers.Ensure(ctx, chosen.Name, params.Path, params.RootSquash)
+			if err != nil {
+				return p.provisionFailure(options.PVC, "ServerUnavailable", fmt.Errorf("cannot prepare the NFS server on node %s: %w", chosen.Name, err))
+			}
 		}
-		if err := p.servers.Validate(ctx, chosen.Name, params.Path, params.RootSquash, endpoint.clusterIP); err != nil {
-			return p.provisionFailure(options.PVC, "ServerUnavailable", fmt.Errorf("cannot validate immutable NFS endpoint on node %s: %w", chosen.Name, err))
+	case "dedicated":
+		dedicated, ok := p.servers.(dedicatedServerEnsurer)
+		if !ok {
+			return p.provisionFailure(options.PVC, "ServerUnavailable", fmt.Errorf("controller does not support dedicated servers; upgrade local-rwx and retry"))
 		}
-		clusterIP = endpoint.clusterIP
-	} else {
-		clusterIP, err = p.servers.Ensure(ctx, chosen.Name, params.Path, params.RootSquash)
+		clusterIP, fsid, err = dedicated.EnsureDedicated(ctx, chosen.Name, params.Path, params.RootSquash, options.PVName)
+		if err != nil {
+			return p.provisionFailure(options.PVC, "ServerUnavailable", fmt.Errorf("cannot prepare dedicated NFS server on node %s: %w", chosen.Name, err))
+		}
 	}
-	if err != nil {
-		return p.provisionFailure(options.PVC, "ServerUnavailable", fmt.Errorf("cannot prepare the NFS server on node %s: %w", chosen.Name, err))
-	}
-	_, exportPath, err := VolumePaths(params.Path, options.PVC.UID)
+
+	hostPath, exportPath, err := ModeVolumePaths(params.Path, params.Mode, options.PVC.UID)
 	if err != nil {
 		return p.provisionFailure(options.PVC, "InvalidVolumePath", err)
 	}
-	if err := p.directories.Ensure(ctx, options.PVName, chosen.Name, params.Path, string(options.PVC.UID)); err != nil {
+	if manager, ok := p.directories.(modeDirectoryManager); ok {
+		err = manager.EnsureMode(ctx, options.PVName, chosen.Name, params.Path, string(options.PVC.UID), params.Mode, params.DirMode, params.UID, params.GID)
+	} else {
+		err = p.directories.Ensure(ctx, options.PVName, chosen.Name, params.Path, string(options.PVC.UID))
+	}
+	if err != nil {
 		return p.provisionFailure(options.PVC, "DirectoryCreateFailed", fmt.Errorf("cannot create the backing directory on node %s; check that path %s is writable by Kubernetes hostPath workloads: %w", chosen.Name, params.Path, err))
 	}
+
 	capacity := options.PVC.Spec.Resources.Requests[corev1.ResourceStorage]
 	volumeMode := corev1.PersistentVolumeFilesystem
 	pv := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: options.PVName, Annotations: map[string]string{
-		AnnotationProvisioner: ProvisionerName, AnnotationServiceIP: clusterIP, AnnotationNode: chosen.Name,
-		AnnotationRootPath: params.Path, AnnotationPVCUID: string(options.PVC.UID), AnnotationClaimNamespace: options.PVC.Namespace,
-		AnnotationClaimName: options.PVC.Name, AnnotationArchive: strconv.FormatBool(params.ArchiveOnDelete), AnnotationRootSquash: strconv.FormatBool(params.RootSquash),
-	}}, Spec: corev1.PersistentVolumeSpec{PersistentVolumeReclaimPolicy: corev1.PersistentVolumeReclaimDelete, AccessModes: append([]corev1.PersistentVolumeAccessMode(nil), options.PVC.Spec.AccessModes...), Capacity: corev1.ResourceList{corev1.ResourceStorage: capacity}, VolumeMode: &volumeMode, MountOptions: []string{"vers=4.1", "proto=tcp", "port=2049"}, PersistentVolumeSource: corev1.PersistentVolumeSource{NFS: &corev1.NFSVolumeSource{Server: clusterIP, Path: exportPath}}}}
-	p.recorder.Eventf(options.PVC, corev1.EventTypeNormal, "Provisioned", "Shared volume is ready on storage node %s through Service ClusterIP %s", chosen.Name, clusterIP)
+		AnnotationProvisioner: ProvisionerName, AnnotationServiceIP: clusterIP, AnnotationNode: chosen.Name, AnnotationRootPath: params.Path,
+		AnnotationPVCUID: string(options.PVC.UID), AnnotationClaimNamespace: options.PVC.Namespace, AnnotationClaimName: options.PVC.Name,
+		AnnotationArchive: strconv.FormatBool(params.ArchiveOnDelete), AnnotationRootSquash: strconv.FormatBool(params.RootSquash), AnnotationMode: params.Mode,
+	}}, Spec: corev1.PersistentVolumeSpec{PersistentVolumeReclaimPolicy: corev1.PersistentVolumeReclaimDelete, AccessModes: append([]corev1.PersistentVolumeAccessMode(nil), options.PVC.Spec.AccessModes...), Capacity: corev1.ResourceList{corev1.ResourceStorage: capacity}, VolumeMode: &volumeMode}}
+	if params.Mode == "hostpath" {
+		typeDir := corev1.HostPathDirectoryOrCreate
+		pv.Spec.PersistentVolumeSource.HostPath = &corev1.HostPathVolumeSource{Path: hostPath, Type: &typeDir}
+		pv.Spec.NodeAffinity = &corev1.VolumeNodeAffinity{Required: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: corev1.LabelHostname, Operator: corev1.NodeSelectorOpIn, Values: []string{chosen.Name}}}}}}}
+	} else {
+		pv.Spec.MountOptions = []string{"nfsvers=4.1", "hard", "noatime", "nodiratime", "nconnect=4"}
+		pv.Spec.PersistentVolumeSource.NFS = &corev1.NFSVolumeSource{Server: clusterIP, Path: exportPath}
+		if fsid != 0 {
+			pv.Annotations[AnnotationFSID] = strconv.FormatUint(uint64(fsid), 10)
+		}
+	}
+	p.recorder.Eventf(options.PVC, corev1.EventTypeNormal, "Provisioned", "%s volume is ready on storage node %s", params.Mode, chosen.Name)
 	localmetrics.SetVolumeState(options.PVName, "available")
 	return pv, ext.ProvisioningFinished, nil
 }
@@ -138,19 +190,37 @@ func (p *Provisioner) Delete(ctx context.Context, pv *corev1.PersistentVolume) e
 	started := time.Now()
 	defer func() { localmetrics.DeleteLatency.Observe(time.Since(started).Seconds()) }()
 	localmetrics.SetVolumeState(pv.Name, "deleting")
-	annotations := pv.Annotations
-	archive, err := strconv.ParseBool(annotations[AnnotationArchive])
+	a := pv.Annotations
+	archive, err := strconv.ParseBool(a[AnnotationArchive])
 	if err != nil {
 		return p.deleteFailure(pv, "InvalidDeleteMetadata", fmt.Errorf("PV archive metadata is invalid; set annotation %s to true or false before retrying deletion", AnnotationArchive))
 	}
 	archiveName := ""
 	if archive {
-		archiveName = ArchiveName(annotations[AnnotationClaimNamespace], annotations[AnnotationClaimName], p.now())
+		archiveName = ArchiveName(a[AnnotationClaimNamespace], a[AnnotationClaimName], p.now())
 	}
-	if err := p.directories.Delete(ctx, pv.Name, annotations[AnnotationNode], annotations[AnnotationRootPath], annotations[AnnotationPVCUID], archiveName, archive); err != nil {
-		return p.deleteFailure(pv, "DirectoryDeleteFailed", fmt.Errorf("cannot %s data on node %s; restore node access and retry PV deletion: %w", map[bool]string{true: "archive", false: "remove"}[archive], annotations[AnnotationNode], err))
+	mode := a[AnnotationMode]
+	if mode == "" {
+		mode = "shared"
 	}
-	p.recorder.Eventf(claimObject(pv), corev1.EventTypeNormal, "VolumeDataHandled", "Backing data was %s on storage node %s", map[bool]string{true: "archived", false: "removed"}[archive], annotations[AnnotationNode])
+	if manager, ok := p.directories.(modeDirectoryManager); ok {
+		err = manager.DeleteMode(ctx, pv.Name, a[AnnotationNode], a[AnnotationRootPath], a[AnnotationPVCUID], mode, archiveName, archive)
+	} else {
+		err = p.directories.Delete(ctx, pv.Name, a[AnnotationNode], a[AnnotationRootPath], a[AnnotationPVCUID], archiveName, archive)
+	}
+	if err != nil {
+		return p.deleteFailure(pv, "DirectoryDeleteFailed", fmt.Errorf("cannot handle data on node %s; restore node access and retry PV deletion: %w", a[AnnotationNode], err))
+	}
+	if mode == "dedicated" {
+		dedicated, ok := p.servers.(dedicatedServerEnsurer)
+		if !ok {
+			return p.deleteFailure(pv, "ServerDeleteFailed", fmt.Errorf("controller does not support dedicated endpoint cleanup; upgrade local-rwx and retry PV deletion"))
+		}
+		if err := dedicated.DeleteDedicated(ctx, pv.Name); err != nil {
+			return p.deleteFailure(pv, "ServerDeleteFailed", fmt.Errorf("cannot remove dedicated NFS endpoint; retry PV deletion: %w", err))
+		}
+	}
+	p.recorder.Eventf(claimObject(pv), corev1.EventTypeNormal, "VolumeDataHandled", "Backing data was handled on storage node %s", a[AnnotationNode])
 	localmetrics.ForgetVolume(pv.Name)
 	return nil
 }
@@ -173,6 +243,7 @@ func claimObject(pv *corev1.PersistentVolume) *corev1.PersistentVolumeClaim {
 	}
 	return claim
 }
+
 func (p *Provisioner) volumeInventory(ctx context.Context) (map[string]int, map[string]recoveryRecord, error) {
 	counts := map[string]int{}
 	endpoints := map[string]recoveryRecord{}
@@ -181,22 +252,30 @@ func (p *Provisioner) volumeInventory(ctx context.Context) (map[string]int, map[
 		return nil, nil, err
 	}
 	for _, pv := range volumes.Items {
-		if pv.Annotations[AnnotationProvisioner] == ProvisionerName {
-			counts[pv.Annotations[AnnotationNode]]++
-			record, err := recoveryRecordFromPV(pv.Name, pv.Annotations, pv.Spec.NFS == nil, func() string {
-				if pv.Spec.NFS == nil {
-					return ""
-				}
-				return pv.Spec.NFS.Server
-			}())
-			if err != nil {
-				return nil, nil, err
-			}
-			if existing, found := endpoints[record.node]; found && existing != record {
-				return nil, nil, fmt.Errorf("PVs for node %s contain conflicting immutable endpoint metadata; restore consistency before provisioning", record.node)
-			}
-			endpoints[record.node] = record
+		if pv.Annotations[AnnotationProvisioner] != ProvisionerName {
+			continue
 		}
+		counts[pv.Annotations[AnnotationNode]]++
+		mode := pv.Annotations[AnnotationMode]
+		if mode == "" {
+			mode = "shared"
+		}
+		if mode != "shared" {
+			continue
+		}
+		record, err := recoveryRecordFromPV(pv.Name, pv.Annotations, pv.Spec.NFS == nil, func() string {
+			if pv.Spec.NFS == nil {
+				return ""
+			}
+			return pv.Spec.NFS.Server
+		}())
+		if err != nil {
+			return nil, nil, err
+		}
+		if existing, found := endpoints[record.node]; found && existing != record {
+			return nil, nil, fmt.Errorf("PVs for node %s contain conflicting immutable endpoint metadata; restore consistency before provisioning", record.node)
+		}
+		endpoints[record.node] = record
 	}
 	return counts, endpoints, nil
 }
@@ -205,6 +284,13 @@ func containsAccessMode(values []corev1.PersistentVolumeAccessMode, wanted corev
 		if value == wanted {
 			return true
 		}
+	}
+	return false
+}
+func knownDatabase(name string) bool {
+	switch strings.ToLower(name) {
+	case "mongodb", "redis", "postgresql", "postgres", "mysql", "mariadb", "etcd", "sqlite", "kafka":
+		return true
 	}
 	return false
 }

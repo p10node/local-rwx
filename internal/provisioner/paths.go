@@ -22,18 +22,21 @@ type Parameters struct {
 	ArchiveOnDelete bool
 	RootSquash      bool
 	NodeName        string
+	DirMode         uint32
+	UID             int64
+	GID             int64
 }
 
 func ParseParameters(values map[string]string) (Parameters, error) {
-	result := Parameters{Mode: DefaultMode, Path: DefaultPath, ArchiveOnDelete: true, RootSquash: true}
+	result := Parameters{Mode: DefaultMode, Path: DefaultPath, ArchiveOnDelete: true, RootSquash: true, DirMode: 0o777, UID: -1, GID: -1}
 	if values == nil {
 		return result, nil
 	}
 	if values["mode"] != "" {
 		result.Mode = values["mode"]
 	}
-	if result.Mode != DefaultMode {
-		return Parameters{}, fmt.Errorf("only mode=shared is supported in this release; set mode=shared or remove the mode parameter")
+	if result.Mode != "shared" && result.Mode != "dedicated" && result.Mode != "hostpath" {
+		return Parameters{}, fmt.Errorf("mode must be shared, dedicated, or hostpath; fix the StorageClass parameter")
 	}
 	if values["path"] != "" {
 		result.Path = filepath.Clean(values["path"])
@@ -55,7 +58,41 @@ func ParseParameters(values map[string]string) (Parameters, error) {
 		}
 	}
 	result.NodeName = values["nodeName"]
+	if raw := values["dirMode"]; raw != "" {
+		mode, parseErr := strconv.ParseUint(raw, 8, 12)
+		if parseErr != nil || mode > 0o777 {
+			return Parameters{}, fmt.Errorf("dirMode must be an octal permission such as 0777; fix the StorageClass parameter")
+		}
+		result.DirMode = uint32(mode)
+	}
+	for key, target := range map[string]*int64{"uid": &result.UID, "gid": &result.GID} {
+		if raw := values[key]; raw != "" {
+			value, parseErr := strconv.ParseInt(raw, 10, 32)
+			if parseErr != nil || value < 0 {
+				return Parameters{}, fmt.Errorf("%s must be a non-negative numeric ID; fix the StorageClass parameter", key)
+			}
+			*target = value
+		}
+	}
 	return result, nil
+}
+
+func ModeVolumePaths(root, mode string, uid types.UID) (hostPath, exportPath string, err error) {
+	if mode == "shared" {
+		return VolumePaths(root, uid)
+	}
+	if !filepath.IsAbs(root) || uid == "" {
+		return "", "", fmt.Errorf("storage root must be absolute and PVC UID must be set")
+	}
+	name := "pvc-" + safeName(string(uid))
+	switch mode {
+	case "dedicated":
+		return filepath.Join(filepath.Clean(root), "dedicated", name, "shared"), "/export", nil
+	case "hostpath":
+		return filepath.Join(filepath.Clean(root), "hostpath", name), "", nil
+	default:
+		return "", "", fmt.Errorf("unsupported volume mode %q", mode)
+	}
 }
 
 func VolumePaths(root string, uid types.UID) (hostPath, exportPath string, err error) {

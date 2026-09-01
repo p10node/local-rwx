@@ -42,6 +42,17 @@ func TestSelectFallsBackToLeastUsedSchedulableReadyNode(t *testing.T) {
 	}
 }
 
+func TestSelectUsesReportedFreeSpaceToBreakEqualVolumeCounts(t *testing.T) {
+	low := readyNode("low", nil)
+	low.Annotations = map[string]string{FreeBytesAnnotation: "1024"}
+	high := readyNode("high", nil)
+	high.Annotations = map[string]string{FreeBytesAnnotation: "4096"}
+	got, err := Select([]corev1.Node{low, high}, &corev1.PersistentVolumeClaim{}, nil, map[string]int{"low": 1, "high": 1})
+	if err != nil || got.Name != "high" {
+		t.Fatalf("Select() = %v, %v; want node with more reported free space", got.Name, err)
+	}
+}
+
 func TestSelectExcludesNodesWithUntoleratedNoScheduleTaints(t *testing.T) {
 	controlPlane := readyNode("control-plane", nil)
 	controlPlane.Spec.Taints = []corev1.Taint{{

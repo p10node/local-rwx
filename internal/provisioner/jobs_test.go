@@ -12,6 +12,15 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 )
 
+func TestDedicatedDirectoryPathsSeparateExportedDataFromRecoveryState(t *testing.T) {
+	if got := modeEnsureDataPath("dedicated", "uid"); got != "/data/dedicated/pvc-uid/shared" {
+		t.Fatalf("dedicated exported data path=%q", got)
+	}
+	if got := modeVolumeRootPath("dedicated", "uid"); got != "/data/dedicated/pvc-uid" {
+		t.Fatalf("dedicated deletion root=%q", got)
+	}
+}
+
 func TestFailedDirectoryJobIsRemovedSoProvisioningCanRetry(t *testing.T) {
 	failed := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{Name: "operation", Namespace: "local-rwx-server"},

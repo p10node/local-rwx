@@ -3,13 +3,15 @@ package node
 import (
 	"fmt"
 	"sort"
+	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
 )
 
 const (
-	StorageLabel   = "local-rwx.p10node.io/storage"
-	NodeAnnotation = "local-rwx.p10node.io/node"
+	StorageLabel        = "local-rwx.p10node.io/storage"
+	NodeAnnotation      = "local-rwx.p10node.io/node"
+	FreeBytesAnnotation = "local-rwx.p10node.io/free-bytes"
 )
 
 // Select chooses a deterministic, Ready, schedulable storage node. PVC annotation
@@ -21,6 +23,9 @@ func Select(nodes []corev1.Node, pvc *corev1.PersistentVolumeClaim, parameters m
 	}
 	if pvc != nil && pvc.Annotations[NodeAnnotation] != "" {
 		explicit = pvc.Annotations[NodeAnnotation]
+	}
+	if pvc != nil && pvc.Annotations["volume.kubernetes.io/selected-node"] != "" {
+		explicit = pvc.Annotations["volume.kubernetes.io/selected-node"]
 	}
 	eligible := make([]corev1.Node, 0, len(nodes))
 	for _, candidate := range nodes {
@@ -58,6 +63,11 @@ func Select(nodes []corev1.Node, pvc *corev1.PersistentVolumeClaim, parameters m
 	sort.Slice(eligible, func(i, j int) bool {
 		left, right := volumesByNode[eligible[i].Name], volumesByNode[eligible[j].Name]
 		if left == right {
+			leftFree, _ := strconv.ParseUint(eligible[i].Annotations[FreeBytesAnnotation], 10, 64)
+			rightFree, _ := strconv.ParseUint(eligible[j].Annotations[FreeBytesAnnotation], 10, 64)
+			if leftFree != rightFree {
+				return leftFree > rightFree
+			}
 			return eligible[i].Name < eligible[j].Name
 		}
 		return left < right

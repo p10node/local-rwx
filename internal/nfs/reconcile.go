@@ -11,6 +11,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes"
@@ -179,7 +180,7 @@ func (e *Ensurer) ensureDeployment(ctx context.Context, name string, labels, ann
 	replicas := int32(1)
 	privileged, escalation, automountToken := false, false, false
 	typeDir := corev1.HostPathDirectoryOrCreate
-	dep := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: e.namespace, Labels: labels, Annotations: annotations, Finalizers: []string{ResourceFinalizer}}, Spec: appsv1.DeploymentSpec{Replicas: &replicas, Selector: &metav1.LabelSelector{MatchLabels: labels}, Strategy: appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType}, Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels, Annotations: annotations}, Spec: corev1.PodSpec{PriorityClassName: "system-cluster-critical", RestartPolicy: corev1.RestartPolicyAlways, AutomountServiceAccountToken: &automountToken, Affinity: &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchFields: []corev1.NodeSelectorRequirement{{Key: "metadata.name", Operator: corev1.NodeSelectorOpIn, Values: []string{nodeName}}}}}}}}, Containers: []corev1.Container{{Name: "server", Image: e.image, ImagePullPolicy: corev1.PullIfNotPresent, Env: []corev1.EnvVar{{Name: "LOCAL_RWX_ROOT_SQUASH", Value: fmt.Sprint(rootSquash)}}, Ports: []corev1.ContainerPort{{Name: "nfs", ContainerPort: 2049, Protocol: corev1.ProtocolTCP}}, SecurityContext: &corev1.SecurityContext{Privileged: &privileged, AllowPrivilegeEscalation: &escalation, Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"DAC_READ_SEARCH", "SYS_RESOURCE"}}, SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}}, VolumeMounts: []corev1.VolumeMount{{Name: "data", MountPath: "/export"}}}}, Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: hostPath, Type: &typeDir}}}}}}}}
+	dep := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: e.namespace, Labels: labels, Annotations: annotations, Finalizers: []string{ResourceFinalizer}}, Spec: appsv1.DeploymentSpec{Replicas: &replicas, Selector: &metav1.LabelSelector{MatchLabels: labels}, Strategy: appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType}, Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels, Annotations: annotations}, Spec: corev1.PodSpec{PriorityClassName: "system-cluster-critical", RestartPolicy: corev1.RestartPolicyAlways, AutomountServiceAccountToken: &automountToken, Affinity: &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchFields: []corev1.NodeSelectorRequirement{{Key: "metadata.name", Operator: corev1.NodeSelectorOpIn, Values: []string{nodeName}}}}}}}}, Containers: []corev1.Container{{Name: "server", Image: e.image, ImagePullPolicy: corev1.PullIfNotPresent, Env: []corev1.EnvVar{{Name: "LOCAL_RWX_ROOT_SQUASH", Value: fmt.Sprint(rootSquash)}}, Ports: []corev1.ContainerPort{{Name: "nfs", ContainerPort: 2049, Protocol: corev1.ProtocolTCP}}, ReadinessProbe: &corev1.Probe{ProbeHandler: corev1.ProbeHandler{TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(2049)}}, InitialDelaySeconds: 1, PeriodSeconds: 2, TimeoutSeconds: 1, FailureThreshold: 3}, Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceMemory: apiresource.MustParse("16Mi"), corev1.ResourceCPU: apiresource.MustParse("10m")}}, SecurityContext: &corev1.SecurityContext{Privileged: &privileged, AllowPrivilegeEscalation: &escalation, Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"DAC_READ_SEARCH", "SYS_RESOURCE"}}, SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}}, VolumeMounts: []corev1.VolumeMount{{Name: "data", MountPath: "/export"}}}}, Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: hostPath, Type: &typeDir}}}}}}}}
 	if !reconcileExisting {
 		_, err := e.client.AppsV1().Deployments(e.namespace).Create(ctx, dep, metav1.CreateOptions{})
 		if err != nil {
@@ -259,7 +260,7 @@ func validateDeployment(dep *appsv1.Deployment, nodeName, hostPath string, rootS
 		return fmt.Errorf("NFS server Deployment %s does not mount recorded hostPath %s; run --recover before provisioning", name, hostPath)
 	}
 	container, found := namedContainer(pod.Containers, "server")
-	if !found || len(container.Command) != 0 || len(container.Args) != 0 || container.WorkingDir != "" || container.Lifecycle != nil || container.LivenessProbe != nil || container.ReadinessProbe != nil || container.StartupProbe != nil || container.Stdin || container.StdinOnce || container.TTY || container.ImagePullPolicy != corev1.PullIfNotPresent || len(container.Env) != 1 || container.Env[0].ValueFrom != nil || len(container.Ports) != 1 || container.Ports[0].Name != "nfs" || container.Ports[0].Protocol != corev1.ProtocolTCP || container.Ports[0].ContainerPort != 2049 || container.Ports[0].HostPort != 0 || container.Ports[0].HostIP != "" || !hasExportMount(container.VolumeMounts) || !hasEnvValue(container.Env, "LOCAL_RWX_ROOT_SQUASH", fmt.Sprint(rootSquash)) {
+	if !found || len(container.Command) != 0 || len(container.Args) != 0 || container.WorkingDir != "" || container.Lifecycle != nil || container.LivenessProbe != nil || !safeReadinessProbe(container.ReadinessProbe) || container.StartupProbe != nil || container.Stdin || container.StdinOnce || container.TTY || container.ImagePullPolicy != corev1.PullIfNotPresent || len(container.Env) != 1 || container.Env[0].ValueFrom != nil || len(container.Ports) != 1 || container.Ports[0].Name != "nfs" || container.Ports[0].Protocol != corev1.ProtocolTCP || container.Ports[0].ContainerPort != 2049 || container.Ports[0].HostPort != 0 || container.Ports[0].HostIP != "" || !hasExportMount(container.VolumeMounts) || !hasEnvValue(container.Env, "LOCAL_RWX_ROOT_SQUASH", fmt.Sprint(rootSquash)) {
 		return fmt.Errorf("NFS server Deployment %s pod template no longer matches immutable export/root-squash settings; run --recover before provisioning", name)
 	}
 	if !safeServerSecurityContext(container.SecurityContext) {
@@ -316,6 +317,10 @@ func hasBackingVolume(volumes []corev1.Volume, hostPath string) bool {
 		}
 	}
 	return false
+}
+
+func safeReadinessProbe(probe *corev1.Probe) bool {
+	return probe != nil && probe.TCPSocket != nil && probe.TCPSocket.Port == intstr.FromInt32(2049) && probe.Exec == nil && probe.HTTPGet == nil && probe.GRPC == nil
 }
 
 func namedContainer(containers []corev1.Container, name string) (corev1.Container, bool) {

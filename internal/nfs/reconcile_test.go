@@ -16,6 +16,79 @@ import (
 	clienttesting "k8s.io/client-go/testing"
 )
 
+func TestDedicatedServerUsesPerPVEndpointAndStableFSID(t *testing.T) {
+	client := fakeWithServiceIPs()
+	ensurer := NewEnsurer(client, "local-rwx-server", "server:test")
+	ip, fsid, err := ensurer.EnsureDedicated(context.Background(), "worker-a", "/data", true, "pvc-abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ip == "" || fsid == 0 || fsid != DedicatedFSID("pvc-abc") {
+		t.Fatalf("ip=%q fsid=%d", ip, fsid)
+	}
+	name := DedicatedName("pvc-abc")
+	dep, err := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dep.Spec.Template.Spec.Containers[0].Env[1].Name != "LOCAL_RWX_FSID" {
+		t.Fatalf("env=%#v", dep.Spec.Template.Spec.Containers[0].Env)
+	}
+	if dep.Spec.Template.Spec.Volumes[0].HostPath.Path != "/data/dedicated/pvc-abc" {
+		t.Fatalf("path=%q", dep.Spec.Template.Spec.Volumes[0].HostPath.Path)
+	}
+	if err := ensurer.DeleteDedicated(context.Background(), "pvc-abc"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.CoreV1().Services("local-rwx-server").Get(context.Background(), name, metav1.GetOptions{}); err == nil {
+		t.Fatal("dedicated Service remains")
+	}
+}
+
+func TestDedicatedServerRetryCompletesPartialEndpointWithoutChangingClusterIP(t *testing.T) {
+	client := fakeWithServiceIPs()
+	ensurer := NewEnsurer(client, "local-rwx-server", "server:test")
+	ip, _, err := ensurer.EnsureDedicated(context.Background(), "worker-a", "/data", true, "pvc-retry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := DedicatedName("pvc-retry")
+	if err := client.PolicyV1().PodDisruptionBudgets("local-rwx-server").Delete(context.Background(), name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.NetworkingV1().NetworkPolicies("local-rwx-server").Delete(context.Background(), name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	retriedIP, _, err := ensurer.EnsureDedicated(context.Background(), "worker-a", "/data", true, "pvc-retry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retriedIP != ip {
+		t.Fatalf("retry changed load-bearing ClusterIP from %s to %s", ip, retriedIP)
+	}
+	if _, err := client.PolicyV1().PodDisruptionBudgets("local-rwx-server").Get(context.Background(), name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("retry did not restore PDB: %v", err)
+	}
+	if _, err := client.NetworkingV1().NetworkPolicies("local-rwx-server").Get(context.Background(), name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("retry did not restore NetworkPolicy: %v", err)
+	}
+}
+
+func TestDedicatedEndpointsHaveDistinctNetworkPolicySelectors(t *testing.T) {
+	client := fakeWithServiceIPs()
+	ensurer := NewEnsurer(client, "local-rwx-server", "server:test")
+	for _, pvName := range []string{"pvc-one", "pvc-two"} {
+		if _, _, err := ensurer.EnsureDedicated(context.Background(), "worker-a", "/data", true, pvName); err != nil {
+			t.Fatal(err)
+		}
+	}
+	one, _ := client.NetworkingV1().NetworkPolicies("local-rwx-server").Get(context.Background(), DedicatedName("pvc-one"), metav1.GetOptions{})
+	two, _ := client.NetworkingV1().NetworkPolicies("local-rwx-server").Get(context.Background(), DedicatedName("pvc-two"), metav1.GetOptions{})
+	if one.Spec.PodSelector.MatchLabels["local-rwx.p10node.io/pv"] == two.Spec.PodSelector.MatchLabels["local-rwx.p10node.io/pv"] {
+		t.Fatalf("dedicated NetworkPolicies share selector: one=%v two=%v", one.Spec.PodSelector.MatchLabels, two.Spec.PodSelector.MatchLabels)
+	}
+}
+
 func TestEnsureServerCreatesLoadBearingPinnedResources(t *testing.T) {
 	client := fakeWithServiceIPs()
 	ensurer := NewEnsurer(client, "local-rwx-server", "server:test")
@@ -49,6 +122,12 @@ func assertDeploymentSafety(t *testing.T, dep *appsv1.Deployment, nodeName, host
 		t.Fatalf("pod is not protected/pinned: %#v", pod)
 	}
 	container := pod.Containers[0]
+	if container.ReadinessProbe == nil || container.ReadinessProbe.TCPSocket == nil || container.ReadinessProbe.TCPSocket.Port.IntValue() != 2049 || container.LivenessProbe != nil {
+		t.Fatalf("server probes = readiness %#v liveness %#v", container.ReadinessProbe, container.LivenessProbe)
+	}
+	if container.Resources.Requests.Memory().String() != "16Mi" || len(container.Resources.Limits) != 0 {
+		t.Fatalf("server memory resources = %#v", container.Resources)
+	}
 	if container.SecurityContext == nil || container.SecurityContext.Privileged == nil || *container.SecurityContext.Privileged || container.SecurityContext.AllowPrivilegeEscalation == nil || *container.SecurityContext.AllowPrivilegeEscalation {
 		t.Fatalf("container privilege settings unsafe: %#v", container.SecurityContext)
 	}
