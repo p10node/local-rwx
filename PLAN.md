@@ -261,10 +261,13 @@ not in a later polish milestone.
    the Service pinned to the same `spec.clusterIP`.
 3. **Pin a stable `fsid` per export.** Ganesha generates file handles from it; if it changes
    on restart or reschedule, live clients get `ESTALE` and pods must be restarted.
-   `dedicated` mode has one export per PV, so derive that FSID from the PV UID. `shared`
+   `dedicated` mode has one export per PV, so derive that FSID from the deterministic
+   external-provisioner PV name (`pvc-<PVC UID>`). The PV object's own UID does not exist
+   until after the provisioner returns the PV object and therefore cannot seed the export.
+   `shared`
    mode has one export for many PVs, so it must never derive the export identity from any
    individual PV: generate the server export FSID once, persist it on the backing hostPath
-   beside recovery state, and reuse it across pod/Deployment reconstruction. PV UIDs identify
+   beside recovery state, and reuse it across pod/Deployment reconstruction. PVC UIDs identify
    shared-mode subdirectories, not the shared export. A stable FSID makes a server restart a
    pause, not an outage.
 4. **Persist Ganesha's NFSv4 recovery state** on the same hostPath (`.local-rwx/ganesha-recov/`).
@@ -299,8 +302,12 @@ kernel's implicit choices are not the ones we want:
   errors and corrupt files. `hard` makes it a pause instead, which is exactly what the
   stable-fsid work in §5.3 buys us. Non-negotiable for a filesystem holding real data.
 - `noatime`, `nodiratime` — readers should not generate write traffic.
-- `nconnect=4` (kernel ≥ 5.3) — parallel TCP connections, removes head-of-line blocking on
-  cold reads. Verify per-distro before making it a default; fall back silently if rejected.
+- `nconnect=4` (kernel ≥ 5.3, including supported distro backports) — parallel TCP
+  connections, removes head-of-line blocking on cold reads. It is part of the shipped
+  NFS-class decision only on supported clients: Kubernetes does not retry a rejected mount
+  option, and `PV.spec.mountOptions` cannot be changed after provisioning. There is no
+  honest "silent fallback" once a PV exists; unsupported clients must use a StorageClass
+  without this option before provisioning.
 - `readMostly: "true"` StorageClass param → a generous `actimeo`, the §3 shared-read lever.
 
 **`PV.spec.mountOptions` is fixed at provision time.** Changing the StorageClass later does
@@ -382,7 +389,8 @@ not left for a user to discover.
 
 What we do about it:
 
-- Paths are PV UIDs, so they are not guessable, but that is obscurity, not a control.
+- Paths are PVC UIDs (also embedded in the deterministic PV name), so they are not guessable,
+  but that is obscurity, not a control.
 - **NetworkPolicy is the actual boundary.** Ship a default policy allowing 2049 only from
   node IPs, and document per-namespace restriction.
 - `mode: dedicated` gives one server + one Service per PVC, so a policy can scope access
@@ -466,6 +474,9 @@ Go, `sigs.k8s.io/sig-storage-lib-external-provisioner/v10` + `controller-runtime
 **M5 — v0.5.0**: async mirror to a second node (periodic rsync/dm), fast manual failover. Explicitly *not* synchronous HA — that's Longhorn's job, and saying so is a feature.
 
 ## 10. Risks / decisions
+
+The v0.3 disposition of every item below — concrete mitigation and what remains open — is
+maintained item by item in `docs/risks.md`.
 
 - **NFS client missing on nodes** → mounts hang with an opaque error. Mitigation: preflight agent + Event + big README section. Highest support-load risk.
 - **Single point of failure per volume** — by design. Say it loudly on the README; do not let anyone deploy it thinking it is HA.
@@ -567,3 +578,14 @@ Reality corrects the plan; the plan does not get to be wrong quietly.
   M2: no `mountOptions` on the StorageClass, no readiness probe on the server, and no
   resource requests on the server pod (BestEffort QoS — first to be evicted, taking every
   volume on the node with it).
+- **2026-09-01, M2 implementation** — dedicated fsid identity corrected from the unavailable
+  post-create PV object UID to the deterministic external-provisioner PV name
+  (`pvc-<PVC UID>`). The same PVC UID already names the backing directory, so retries retain
+  one export identity.
+- **2026-09-01, M2 implementation** — removed the proposed silent `nconnect` fallback:
+  Kubernetes treats rejected mount options as mount failures and existing
+  `PV.spec.mountOptions` are immutable. Support and migration docs now require deciding the
+  option before provisioning.
+- **2026-09-01, v0.3 scope** — a controller `--adopt` command is not implemented. The
+  migration guide documents the supported static-PV adoption/copy procedures and the
+  required writer quiescence and backup; automated adoption remains post-v0.3 work.
