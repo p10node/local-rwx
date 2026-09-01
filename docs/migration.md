@@ -24,9 +24,10 @@ Recommended no-copy procedure:
 1. Stop the application and change the source PV reclaim policy to `Retain` before deleting its claim:
 
    ```sh
+   WORKLOAD=my-deployment
    SOURCE_PV=$(kubectl -n "$CLAIM_NAMESPACE" get pvc "$CLAIM_NAME" -o jsonpath='{.spec.volumeName}')
    kubectl patch pv "$SOURCE_PV" -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
-   kubectl -n "$CLAIM_NAMESPACE" scale deployment/<workload> --replicas=0
+   kubectl -n "$CLAIM_NAMESPACE" scale deployment/"$WORKLOAD" --replicas=0
    kubectl -n "$CLAIM_NAMESPACE" delete pvc "$CLAIM_NAME"
    ```
 
