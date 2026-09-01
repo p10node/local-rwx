@@ -1,0 +1,34 @@
+# Security
+
+## Trust model
+
+local-rwx v0.1.0 uses NFS `sec=sys`. The server trusts numeric UID and GID values supplied by clients; it does not authenticate workloads. A workload that can reach TCP 2049 and learns another export path may impersonate file ownership. PVC UID-based paths reduce accidental discovery but are not authorization.
+
+Use shared mode only in a trusted cluster. Kerberos is out of scope. Dedicated mode, which permits per-volume network scoping, is planned for v0.2.0.
+
+## Pod Security
+
+The generated manifest creates:
+
+- `local-rwx-system` with restricted Pod Security enforcement for the controller;
+- `local-rwx-server` with privileged Pod Security enforcement because Kubernetes baseline/restricted policies reject hostPath and the required capability additions.
+
+The server container itself remains explicitly non-privileged:
+
+- `privileged: false`;
+- `allowPrivilegeEscalation: false`;
+- seccomp `RuntimeDefault`;
+- all capabilities dropped, then only `CAP_DAC_READ_SEARCH` and `CAP_SYS_RESOURCE` added;
+- no `CAP_SYS_ADMIN`.
+
+Do not weaken this distinction by setting the server container privileged.
+
+## Network
+
+NFSv4.1 uses TCP 2049 only. There is no NFSv3, rpcbind, statd, mountd, or UDP endpoint. The supplied NetworkPolicy is an example that allows TCP 2049 from node addresses because kubelet mount traffic originates from host network namespaces, not consumer pod IPs. Replace its broad node CIDR with the actual node CIDRs for the cluster before production use.
+
+`rootSquash=true` is the default. Disabling it lets client root act as server root and is unsafe across tenants.
+
+## Availability and deletion
+
+Data exists on one node. Finalizers protect the Service ClusterIP and server Deployment, but they do not add replication. Maintain backups. `archiveOnDelete=true` protects against accidental PVC deletion by moving data instead of removing it; archives still consume local disk and need an operator retention policy.
