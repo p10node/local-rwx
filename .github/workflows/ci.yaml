@@ -57,6 +57,7 @@ jobs:
         run: go test ./test/packaging -run TestHelmDefaultsMatchGeneratedManifest -v
       - name: Render kustomize install paths
         run: |
+          kubectl kustomize deploy/kustomize >/tmp/local-rwx-root.yaml
           kubectl kustomize deploy/kustomize/base >/tmp/local-rwx-base.yaml
           kubectl kustomize deploy/kustomize/overlays/default >/tmp/local-rwx-default.yaml
           kubectl kustomize deploy/kustomize/overlays/k3s >/tmp/local-rwx-k3s.yaml
