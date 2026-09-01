@@ -1,0 +1,61 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: local-rwx-server
+  namespace: local-rwx-spike
+  finalizers:
+    - local-rwx.p10node.io/storage-protection
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: local-rwx-server
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: local-rwx-server
+    spec:
+      priorityClassName: system-cluster-critical
+      nodeSelector:
+        kubernetes.io/hostname: local-rwx-spike-worker
+      containers:
+        - name: server
+          image: local-rwx-server:spike
+          imagePullPolicy: Never
+          ports:
+            - name: nfs
+              containerPort: 2049
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities:
+              add: ["DAC_READ_SEARCH", "SYS_RESOURCE"]
+            seccompProfile:
+              type: RuntimeDefault
+          readinessProbe:
+            tcpSocket:
+              port: nfs
+            initialDelaySeconds: 2
+            periodSeconds: 2
+          volumeMounts:
+            - name: export
+              mountPath: /export
+      volumes:
+        - name: export
+          hostPath:
+            path: /var/lib/local-rwx
+            type: DirectoryOrCreate
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: local-rwx-server
+  namespace: local-rwx-spike
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: local-rwx-server
