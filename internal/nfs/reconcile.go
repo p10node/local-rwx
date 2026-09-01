@@ -73,14 +73,15 @@ func (e *Ensurer) Validate(ctx context.Context, nodeName, hostPath string, rootS
 	if err != nil {
 		return fmt.Errorf("get NFS server Deployment %s: %w", name, err)
 	}
-	if dep.DeletionTimestamp != nil {
-		return fmt.Errorf("NFS server Deployment %s is marked for deletion; restore it before provisioning", name)
+	if err := validateDeployment(dep, nodeName, hostPath, rootSquash); err != nil {
+		return err
 	}
-	if dep.Annotations[AnnotationNode] != nodeName || dep.Annotations[AnnotationPath] != hostPath || dep.Annotations[AnnotationSquash] != fmt.Sprint(rootSquash) {
-		return fmt.Errorf("NFS server Deployment %s does not match immutable shared settings; run --recover only after restoring consistent metadata", name)
-	}
-	if _, err := e.client.PolicyV1().PodDisruptionBudgets(e.namespace).Get(ctx, name, metav1.GetOptions{}); err != nil {
+	pdb, err := e.client.PolicyV1().PodDisruptionBudgets(e.namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
 		return fmt.Errorf("get NFS server PodDisruptionBudget %s; run --recover before provisioning: %w", name, err)
+	}
+	if err := validatePDB(pdb, name); err != nil {
+		return err
 	}
 	return nil
 }
@@ -106,14 +107,14 @@ func (e *Ensurer) ensure(ctx context.Context, nodeName, hostPath string, rootSqu
 	if err != nil {
 		return "", fmt.Errorf("ensure load-bearing NFS Service: %w", err)
 	}
-	if err := validateService(svc, nodeName, hostPath, rootSquash, requestedClusterIP); err != nil {
-		return "", err
-	}
 	if !hasString(svc.Finalizers, ResourceFinalizer) {
 		svc.Finalizers = append(svc.Finalizers, ResourceFinalizer)
 		if svc, err = e.client.CoreV1().Services(e.namespace).Update(ctx, svc, metav1.UpdateOptions{}); err != nil {
 			return "", fmt.Errorf("protect load-bearing NFS Service: %w", err)
 		}
+	}
+	if err := validateService(svc, nodeName, hostPath, rootSquash, requestedClusterIP); err != nil {
+		return "", err
 	}
 	if err := e.ensureDeployment(ctx, name, labels, annotations, nodeName, hostPath, rootSquash, reconcileExisting); err != nil {
 		return "", err
@@ -155,13 +156,115 @@ func validateService(svc *corev1.Service, nodeName, hostPath string, rootSquash 
 	if svc.Annotations[AnnotationPath] != hostPath || svc.Annotations[AnnotationNode] != nodeName || svc.Annotations[AnnotationSquash] != fmt.Sprint(rootSquash) {
 		return fmt.Errorf("NFS server %s already uses different immutable shared settings; use the same path and rootSquash settings for every shared StorageClass on node %s", svc.Name, nodeName)
 	}
+	if !hasString(svc.Finalizers, ResourceFinalizer) {
+		return fmt.Errorf("NFS Service %s is missing protection finalizer %s; run --recover before provisioning", svc.Name, ResourceFinalizer)
+	}
 	if svc.Spec.ClusterIP == "" || svc.Spec.ClusterIP == corev1.ClusterIPNone {
 		return fmt.Errorf("NFS Service %s has no allocated ClusterIP; wait for Kubernetes service allocation and retry", svc.Name)
 	}
 	if requestedClusterIP != "" && svc.Spec.ClusterIP != requestedClusterIP {
 		return fmt.Errorf("NFS Service %s uses ClusterIP %s, not the recorded immutable address %s; do not change existing PVs", svc.Name, svc.Spec.ClusterIP, requestedClusterIP)
 	}
+	if len(svc.Spec.Ports) != 1 || svc.Spec.Ports[0].Protocol != corev1.ProtocolTCP || svc.Spec.Ports[0].Port != 2049 || svc.Spec.Ports[0].TargetPort != intstr.FromInt32(2049) {
+		return fmt.Errorf("NFS Service %s no longer exposes only TCP 2049; run --recover after restoring safe endpoint settings", svc.Name)
+	}
+	if svc.Spec.Selector["local-rwx.p10node.io/server"] != svc.Name {
+		return fmt.Errorf("NFS Service %s selector no longer targets its pinned server; run --recover before provisioning", svc.Name)
+	}
 	return nil
+}
+
+func validateDeployment(dep *appsv1.Deployment, nodeName, hostPath string, rootSquash bool) error {
+	name := dep.Name
+	if dep.DeletionTimestamp != nil {
+		return fmt.Errorf("NFS server Deployment %s is marked for deletion; restore it before provisioning", name)
+	}
+	if !hasString(dep.Finalizers, ResourceFinalizer) {
+		return fmt.Errorf("NFS server Deployment %s is missing protection finalizer %s; run --recover before provisioning", name, ResourceFinalizer)
+	}
+	if dep.Annotations[AnnotationNode] != nodeName || dep.Annotations[AnnotationPath] != hostPath || dep.Annotations[AnnotationSquash] != fmt.Sprint(rootSquash) {
+		return fmt.Errorf("NFS server Deployment %s does not match immutable shared settings; run --recover only after restoring consistent metadata", name)
+	}
+	pod := dep.Spec.Template.Spec
+	if !isPinnedToNode(pod.Affinity, nodeName) {
+		return fmt.Errorf("NFS server Deployment %s is not pinned exclusively to recorded node %s; run --recover before provisioning", name, nodeName)
+	}
+	if pod.PriorityClassName != "system-cluster-critical" {
+		return fmt.Errorf("NFS server Deployment %s lost required system-cluster-critical priority; run --recover before provisioning", name)
+	}
+	if !hasBackingVolume(pod.Volumes, hostPath) {
+		return fmt.Errorf("NFS server Deployment %s does not mount recorded hostPath %s; run --recover before provisioning", name, hostPath)
+	}
+	container, found := namedContainer(pod.Containers, "server")
+	if !found || !hasExportMount(container.VolumeMounts) || !hasEnvValue(container.Env, "LOCAL_RWX_ROOT_SQUASH", fmt.Sprint(rootSquash)) {
+		return fmt.Errorf("NFS server Deployment %s pod template no longer matches immutable export/root-squash settings; run --recover before provisioning", name)
+	}
+	if !safeServerSecurityContext(container.SecurityContext) {
+		return fmt.Errorf("NFS server Deployment %s security context drifted from the required non-privileged profile; run --recover before provisioning", name)
+	}
+	if dep.Status.AvailableReplicas < 1 {
+		return fmt.Errorf("NFS server Deployment %s has no available replica; restore the server before provisioning", name)
+	}
+	return nil
+}
+
+func validatePDB(pdb *policyv1.PodDisruptionBudget, serverName string) error {
+	if pdb.DeletionTimestamp != nil || pdb.Spec.MinAvailable == nil || pdb.Spec.MinAvailable.IntValue() != 1 || pdb.Spec.Selector == nil || pdb.Spec.Selector.MatchLabels["local-rwx.p10node.io/server"] != serverName {
+		return fmt.Errorf("NFS server PodDisruptionBudget %s no longer protects one pinned server replica; run --recover before provisioning", pdb.Name)
+	}
+	return nil
+}
+
+func isPinnedToNode(affinity *corev1.Affinity, nodeName string) bool {
+	if affinity == nil || affinity.NodeAffinity == nil || affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil {
+		return false
+	}
+	terms := affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+	return len(terms) == 1 && len(terms[0].MatchExpressions) == 0 && len(terms[0].MatchFields) == 1 && terms[0].MatchFields[0].Key == "metadata.name" && terms[0].MatchFields[0].Operator == corev1.NodeSelectorOpIn && len(terms[0].MatchFields[0].Values) == 1 && terms[0].MatchFields[0].Values[0] == nodeName
+}
+
+func hasBackingVolume(volumes []corev1.Volume, hostPath string) bool {
+	for _, volume := range volumes {
+		if volume.Name == "data" && volume.HostPath != nil && volume.HostPath.Path == hostPath && volume.HostPath.Type != nil && *volume.HostPath.Type == corev1.HostPathDirectoryOrCreate {
+			return true
+		}
+	}
+	return false
+}
+
+func namedContainer(containers []corev1.Container, name string) (corev1.Container, bool) {
+	for _, container := range containers {
+		if container.Name == name {
+			return container, true
+		}
+	}
+	return corev1.Container{}, false
+}
+
+func hasExportMount(mounts []corev1.VolumeMount) bool {
+	for _, mount := range mounts {
+		if mount.Name == "data" && mount.MountPath == "/export" && !mount.ReadOnly {
+			return true
+		}
+	}
+	return false
+}
+
+func hasEnvValue(env []corev1.EnvVar, name, value string) bool {
+	for _, variable := range env {
+		if variable.Name == name && variable.Value == value && variable.ValueFrom == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func safeServerSecurityContext(security *corev1.SecurityContext) bool {
+	if security == nil || security.Privileged == nil || *security.Privileged || security.AllowPrivilegeEscalation == nil || *security.AllowPrivilegeEscalation || security.SeccompProfile == nil || security.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault || security.Capabilities == nil {
+		return false
+	}
+	add := security.Capabilities.Add
+	return len(add) == 2 && add[0] == "DAC_READ_SEARCH" && add[1] == "SYS_RESOURCE"
 }
 
 func (e *Ensurer) ensurePDB(ctx context.Context, name string, labels map[string]string) error {

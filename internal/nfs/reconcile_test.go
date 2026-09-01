@@ -9,6 +9,7 @@ import (
 	policyv1 "k8s.io/api/policy/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
 )
@@ -94,6 +95,121 @@ func TestEnsureExistingServerDoesNotApplyImageDriftOnProvisioningPath(t *testing
 	if got := dep.Spec.Template.Spec.Containers[0].Image; got != "server:old" {
 		t.Fatalf("existing server image=%q after PVC hot-path Ensure, want server:old", got)
 	}
+}
+
+func TestValidateRejectsRemovedEndpointFinalizers(t *testing.T) {
+	for _, resource := range []string{"service", "deployment"} {
+		t.Run(resource, func(t *testing.T) {
+			client, ensurer, ip := establishedEndpoint(t)
+			name := ServerName("worker-a")
+			if resource == "service" {
+				svc, err := client.CoreV1().Services("local-rwx-server").Get(context.Background(), name, metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				svc.Finalizers = nil
+				if _, err := client.CoreV1().Services("local-rwx-server").Update(context.Background(), svc, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				dep, err := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), name, metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				dep.Finalizers = nil
+				if _, err := client.AppsV1().Deployments("local-rwx-server").Update(context.Background(), dep, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := ensurer.Validate(context.Background(), "worker-a", "/data", true, ip); err == nil {
+				t.Fatalf("Validate accepted %s without protection finalizer", resource)
+			}
+		})
+	}
+}
+
+func TestValidateRejectsPodTemplateCoordinateDrift(t *testing.T) {
+	tests := map[string]func(*appsv1.Deployment){
+		"node affinity": func(dep *appsv1.Deployment) {
+			dep.Spec.Template.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms[0].MatchFields[0].Values[0] = "worker-b"
+		},
+		"host path": func(dep *appsv1.Deployment) {
+			dep.Spec.Template.Spec.Volumes[0].HostPath.Path = "/other"
+		},
+		"export mount": func(dep *appsv1.Deployment) {
+			dep.Spec.Template.Spec.Containers[0].VolumeMounts[0].MountPath = "/wrong"
+		},
+		"root squash": func(dep *appsv1.Deployment) {
+			dep.Spec.Template.Spec.Containers[0].Env[0].Value = "false"
+		},
+	}
+	for name, drift := range tests {
+		t.Run(name, func(t *testing.T) {
+			client, ensurer, ip := establishedEndpoint(t)
+			dep, err := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), ServerName("worker-a"), metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			drift(dep)
+			if _, err := client.AppsV1().Deployments("local-rwx-server").Update(context.Background(), dep, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if err := ensurer.Validate(context.Background(), "worker-a", "/data", true, ip); err == nil {
+				t.Fatalf("Validate accepted drifted %s", name)
+			}
+		})
+	}
+}
+
+func TestValidateRejectsUnavailableDeploymentAndUnsafePDB(t *testing.T) {
+	t.Run("unavailable deployment", func(t *testing.T) {
+		client, ensurer, ip := establishedEndpoint(t)
+		dep, err := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), ServerName("worker-a"), metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dep.Status.AvailableReplicas = 0
+		if _, err := client.AppsV1().Deployments("local-rwx-server").UpdateStatus(context.Background(), dep, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := ensurer.Validate(context.Background(), "worker-a", "/data", true, ip); err == nil {
+			t.Fatal("Validate accepted unavailable server Deployment")
+		}
+	})
+	t.Run("unsafe PDB", func(t *testing.T) {
+		client, ensurer, ip := establishedEndpoint(t)
+		pdb, err := client.PolicyV1().PodDisruptionBudgets("local-rwx-server").Get(context.Background(), ServerName("worker-a"), metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		zero := intstr.FromInt32(0)
+		pdb.Spec.MinAvailable = &zero
+		if _, err := client.PolicyV1().PodDisruptionBudgets("local-rwx-server").Update(context.Background(), pdb, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := ensurer.Validate(context.Background(), "worker-a", "/data", true, ip); err == nil {
+			t.Fatal("Validate accepted unsafe PodDisruptionBudget")
+		}
+	})
+}
+
+func establishedEndpoint(t *testing.T) (*fake.Clientset, *Ensurer, string) {
+	t.Helper()
+	client := fakeWithServiceIPs()
+	ensurer := NewEnsurer(client, "local-rwx-server", "server:test")
+	ip, err := ensurer.Ensure(context.Background(), "worker-a", "/data", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dep, err := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), ServerName("worker-a"), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dep.Status.AvailableReplicas = 1
+	if _, err := client.AppsV1().Deployments("local-rwx-server").UpdateStatus(context.Background(), dep, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	return client, ensurer, ip
 }
 
 func TestRecoverServerPinsTheRecordedClusterIP(t *testing.T) {

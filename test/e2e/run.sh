@@ -281,7 +281,11 @@ until recovered_ip=$(kubectl --context "$context" -n "$server_ns" get service "$
   sleep 1
 done
 [ "$recovered_ip" = "$protected_ip" ] || fail "--recover changed immutable ClusterIP $protected_ip to $recovered_ip"
-kubectl --context "$context" -n "$controller_ns" logs deployment/local-rwx-controller | grep -Fq 'recovered immutable NFS endpoints from PV annotations'
+recovery_logs=$(kubectl --context "$context" -n "$controller_ns" logs deployment/local-rwx-controller)
+case "$recovery_logs" in
+  *"recovered immutable NFS endpoints from PV annotations"*) ;;
+  *) fail "controller logs do not confirm immutable endpoint recovery" ;;
+esac
 wait_pvc_bound blocked
 apply_consumer recovered restart "$cluster-worker"
 kubectl --context "$context" -n "$test_ns" wait pod/recovered --for=condition=Ready --timeout=180s
