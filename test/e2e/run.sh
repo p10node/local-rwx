@@ -131,16 +131,18 @@ cleanup
 kind create cluster --name "$cluster" --config "$root/test/e2e/kind.yaml" --wait 120s
 kind load docker-image --name "$cluster" "$controller_image" "$server_image" "$tools_image"
 for node in "$cluster-worker" "$cluster-worker2"; do
-  installed=false
-  for attempt in 1 2 3; do
-    if docker exec "$node" sh -c 'timeout 180 apt-get -o Acquire::Retries=3 update >/dev/null && timeout 180 env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends nfs-common >/dev/null'; then
-      installed=true
-      break
-    fi
-    printf 'retrying nfs-common install on %s (attempt %s)\n' "$node" "$attempt" >&2
-    sleep 2
-  done
-  [ "$installed" = true ] || fail "could not install nfs-common on $node after three attempts"
+  if ! docker exec "$node" test -x /sbin/mount.nfs; then
+    installed=false
+    for attempt in 1 2 3; do
+      if docker exec "$node" sh -c 'timeout 180 apt-get -o Acquire::Retries=3 update >/dev/null && timeout 180 env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends nfs-common >/dev/null'; then
+        installed=true
+        break
+      fi
+      printf 'retrying nfs-common install on %s (attempt %s)\n' "$node" "$attempt" >&2
+      sleep 2
+    done
+    [ "$installed" = true ] || fail "could not install nfs-common on $node after three attempts"
+  fi
   docker exec "$node" test -x /sbin/mount.nfs
 done
 kubectl --context "$context" wait nodes --all --for=condition=Ready --timeout=120s
