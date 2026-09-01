@@ -1,0 +1,110 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  packages: write
+  id-token: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      CONTROLLER_IMAGE: ghcr.io/p10node/local-rwx-controller
+      SERVER_IMAGE: ghcr.io/p10node/local-rwx-server
+      CHART_REF: oci://ghcr.io/p10node/charts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.18.4
+      - uses: sigstore/cosign-installer@v3.9.2
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push controller image
+        id: controller
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: build/controller/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.CONTROLLER_IMAGE }}:${{ github.ref_name }}
+          build-args: VERSION=${{ github.ref_name }}
+          provenance: mode=max
+          sbom: true
+      - name: Build and push server image
+        id: server
+        uses: docker/build-push-action@v6
+        with:
+          context: build/server
+          file: build/server/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.SERVER_IMAGE }}:${{ github.ref_name }}
+          provenance: mode=max
+          sbom: true
+      - name: Sign images
+        env:
+          CONTROLLER_DIGEST: ${{ steps.controller.outputs.digest }}
+          SERVER_DIGEST: ${{ steps.server.outputs.digest }}
+        run: |
+          cosign sign --yes "$CONTROLLER_IMAGE@$CONTROLLER_DIGEST"
+          cosign sign --yes "$SERVER_IMAGE@$SERVER_DIGEST"
+      - name: Create release artifacts
+        run: |
+          set -euo pipefail
+          version=${GITHUB_REF_NAME#v}
+          mkdir -p dist
+          helm lint charts/local-rwx
+          helm template local-rwx charts/local-rwx \
+            --set-string controller.image.tag="$GITHUB_REF_NAME" \
+            --set-string server.image.tag="$GITHUB_REF_NAME" \
+            >dist/local-rwx.yaml
+          helm package charts/local-rwx --version "$version" --app-version "$version" --destination dist
+      - name: Generate SPDX SBOMs
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ env.CONTROLLER_IMAGE }}@${{ steps.controller.outputs.digest }}
+          artifact-name: local-rwx-controller.spdx.json
+          output-file: dist/local-rwx-controller.spdx.json
+      - name: Generate server SPDX SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ env.SERVER_IMAGE }}@${{ steps.server.outputs.digest }}
+          artifact-name: local-rwx-server.spdx.json
+          output-file: dist/local-rwx-server.spdx.json
+      - name: Push and sign Helm chart
+        run: |
+          set -euo pipefail
+          chart=$(printf '%s\n' dist/local-rwx-*.tgz)
+          push_output=$(helm push "$chart" "$CHART_REF")
+          printf '%s\n' "$push_output"
+          digest=$(printf '%s\n' "$push_output" | sed -n 's/^Digest: //p')
+          test -n "$digest"
+          cosign sign --yes "ghcr.io/p10node/charts/local-rwx@$digest"
+          cosign sign-blob --yes --bundle "${chart}.sigstore.json" "$chart"
+      - name: Publish GitHub release with generated changelog
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/local-rwx.yaml
+            dist/local-rwx-*.tgz
+            dist/local-rwx-*.tgz.sigstore.json
+            dist/*.spdx.json
