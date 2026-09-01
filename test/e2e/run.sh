@@ -2,6 +2,7 @@
 set -euo pipefail
 
 cluster=${LOCAL_RWX_E2E_CLUSTER:-local-rwx-e2e}
+node_image=${LOCAL_RWX_E2E_NODE_IMAGE:-}
 context=kind-$cluster
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 results=${LOCAL_RWX_E2E_RESULTS:-$root/.tmp/e2e}
@@ -128,11 +129,17 @@ docker build -t "$tools_image" -f "$root/hack/spike/tools.Dockerfile" "$root"
 
 printf '\n== fresh three-node cluster ==\n'
 cleanup
-kind create cluster --name "$cluster" --config "$root/test/e2e/kind.yaml" --wait 120s
+kind_create=(kind create cluster --name "$cluster" --config "$root/test/e2e/kind.yaml" --wait 120s)
+if [ -n "$node_image" ]; then
+  kind_create+=(--image "$node_image")
+fi
+"${kind_create[@]}"
 kind load docker-image --name "$cluster" "$controller_image" "$server_image" "$tools_image"
 for node in "$cluster-worker" "$cluster-worker2"; do
-  if ! docker exec "$node" test -x /sbin/mount.nfs; then
-    installed=false
+  installed=false
+  if docker exec "$node" test -x /sbin/mount.nfs || docker exec "$node" test -x /usr/sbin/mount.nfs; then
+    installed=true
+  else
     for attempt in 1 2 3; do
       if docker exec "$node" sh -c 'timeout 180 apt-get -o Acquire::Retries=3 update >/dev/null && timeout 180 env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends nfs-common >/dev/null'; then
         installed=true
@@ -141,9 +148,9 @@ for node in "$cluster-worker" "$cluster-worker2"; do
       printf 'retrying nfs-common install on %s (attempt %s)\n' "$node" "$attempt" >&2
       sleep 2
     done
-    [ "$installed" = true ] || fail "could not install nfs-common on $node after three attempts"
   fi
-  docker exec "$node" test -x /sbin/mount.nfs
+  [ "$installed" = true ] || fail "could not install nfs-common on $node after three attempts"
+  docker exec "$node" sh -c 'test -x /sbin/mount.nfs || test -x /usr/sbin/mount.nfs'
 done
 kubectl --context "$context" wait nodes --all --for=condition=Ready --timeout=120s
 

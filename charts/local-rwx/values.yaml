@@ -1,0 +1,36 @@
+controller:
+  image:
+    repository: ghcr.io/p10node/local-rwx-controller
+    # Kept equal to the current generated manifest; the integration version bump
+    # updates both sources atomically so the default renders cannot drift.
+    tag: v0.1.0
+  nodeSelector: {}
+  resources:
+    requests:
+      cpu: 20m
+      memory: 32Mi
+    limits:
+      memory: 128Mi
+
+server:
+  image:
+    repository: ghcr.io/p10node/local-rwx-server
+    tag: v0.1.0
+
+storageClass:
+  mode: shared
+  path: /var/lib/local-rwx
+  archiveOnDelete: true
+  rootSquash: true
+  # Pin provisioning to one existing Kubernetes node. Empty uses automatic selection.
+  nodeName: ""
+
+# Ganesha requires hostPath and two added capabilities. This PSA enforcement
+# level permits the pod while its container remains explicitly non-privileged.
+podSecurity:
+  enforce: privileged
+
+# NFS mounts originate from node addresses. The zero-config policy allows
+# TCP/2049 from all node CIDRs; disable only when supplying an equivalent policy.
+networkPolicy:
+  enabled: true
