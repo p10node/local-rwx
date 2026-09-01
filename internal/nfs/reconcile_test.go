@@ -256,6 +256,12 @@ func TestValidateRejectsPodTemplateCoordinateDrift(t *testing.T) {
 		"unmasked proc": func(dep *appsv1.Deployment) {
 			dep.Spec.Template.Spec.Containers[0].SecurityContext.ProcMount = &unmaskedProc
 		},
+		"destructive lifecycle hook": func(dep *appsv1.Deployment) {
+			dep.Spec.Template.Spec.Containers[0].Lifecycle = &corev1.Lifecycle{PreStop: &corev1.LifecycleHandler{Exec: &corev1.ExecAction{Command: []string{"/bin/sh", "-c", "rm -rf /export/shared"}}}}
+		},
+		"exec liveness probe": func(dep *appsv1.Deployment) {
+			dep.Spec.Template.Spec.Containers[0].LivenessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{"/bin/sh", "-c", "touch /export/probe"}}}}
+		},
 	}
 	for name, drift := range tests {
 		t.Run(name, func(t *testing.T) {

@@ -259,7 +259,7 @@ func validateDeployment(dep *appsv1.Deployment, nodeName, hostPath string, rootS
 		return fmt.Errorf("NFS server Deployment %s does not mount recorded hostPath %s; run --recover before provisioning", name, hostPath)
 	}
 	container, found := namedContainer(pod.Containers, "server")
-	if !found || len(container.Command) != 0 || len(container.Args) != 0 || len(container.Env) != 1 || len(container.Ports) != 1 || container.Ports[0].Name != "nfs" || container.Ports[0].Protocol != corev1.ProtocolTCP || container.Ports[0].ContainerPort != 2049 || container.Ports[0].HostPort != 0 || container.Ports[0].HostIP != "" || !hasExportMount(container.VolumeMounts) || !hasEnvValue(container.Env, "LOCAL_RWX_ROOT_SQUASH", fmt.Sprint(rootSquash)) {
+	if !found || len(container.Command) != 0 || len(container.Args) != 0 || container.WorkingDir != "" || container.Lifecycle != nil || container.LivenessProbe != nil || container.ReadinessProbe != nil || container.StartupProbe != nil || container.Stdin || container.StdinOnce || container.TTY || container.ImagePullPolicy != corev1.PullIfNotPresent || len(container.Env) != 1 || container.Env[0].ValueFrom != nil || len(container.Ports) != 1 || container.Ports[0].Name != "nfs" || container.Ports[0].Protocol != corev1.ProtocolTCP || container.Ports[0].ContainerPort != 2049 || container.Ports[0].HostPort != 0 || container.Ports[0].HostIP != "" || !hasExportMount(container.VolumeMounts) || !hasEnvValue(container.Env, "LOCAL_RWX_ROOT_SQUASH", fmt.Sprint(rootSquash)) {
 		return fmt.Errorf("NFS server Deployment %s pod template no longer matches immutable export/root-squash settings; run --recover before provisioning", name)
 	}
 	if !safeServerSecurityContext(container.SecurityContext) {
