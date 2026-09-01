@@ -198,6 +198,23 @@ Actions:
 install, one project: RWO node-local for apps that replicate themselves, RWX over NFS for
 data that is genuinely shared.
 
+### Non-goals — say these out loud, they are half the design
+
+Not accidental omissions. Each one is a deliberate refusal that keeps the project small,
+and each has a named better tool:
+
+- **No synchronous replication, no storage-level HA.** Data lives on one node. → Longhorn,
+  Ceph, Mayastor.
+- **No distributed filesystem.** No striping across nodes, no scale-out namespace. → CephFS.
+- **No Kerberos, no real tenant authentication.** `sec=sys` only. → a storage system with
+  authentication if the cluster is hostile.
+- **No CRDs in v0.x.** StorageClass parameters, PVC annotations and node labels are the
+  whole API. This is what keeps install to one manifest, and it means nothing to upgrade,
+  convert, or leave behind on uninstall.
+- **No block volumes**, no `volumeMode: Block`. Filesystem only.
+- **No windows nodes**, no non-Linux clients.
+- **Not a backup system.** M4 adds export-to-S3; it will never be a retention policy engine.
+
 ## 5. Core design
 
 ```
@@ -270,6 +287,70 @@ not in a later polish milestone.
 - `shared` (default) — one ganesha Deployment per storage node, one export, subdir per PVC. Fewest pods, no reconfiguration on provision.
 - `dedicated` — one ganesha Deployment + Service per PVC. Isolation, independent restart, per-volume tuning.
 - `hostpath` — no NFS, plain node-local PV with node affinity (drop-in local-path replacement for RWO).
+
+### Mount options — currently unset, and that is a gap
+
+The StorageClass ships no `mountOptions` today. Defaults must be explicit, because the
+kernel's implicit choices are not the ones we want:
+
+- `nfsvers=4.1` — pin it. The server is v4.1-only; letting the client negotiate leaves a
+  confusing failure when it tries something else.
+- `hard` — **never `soft`.** A soft mount turns a slow or restarting server into silent I/O
+  errors and corrupt files. `hard` makes it a pause instead, which is exactly what the
+  stable-fsid work in §5.3 buys us. Non-negotiable for a filesystem holding real data.
+- `noatime`, `nodiratime` — readers should not generate write traffic.
+- `nconnect=4` (kernel ≥ 5.3) — parallel TCP connections, removes head-of-line blocking on
+  cold reads. Verify per-distro before making it a default; fall back silently if rejected.
+- `readMostly: "true"` StorageClass param → a generous `actimeo`, the §3 shared-read lever.
+
+**`PV.spec.mountOptions` is fixed at provision time.** Changing the StorageClass later does
+not touch existing PVs. Document that, and treat the defaults as a decision that is
+expensive to revisit, not a tunable.
+
+**`hard` has an operational consequence**: if the server is gone, clients block forever.
+So the uninstall and drain order is *consumers first, server second*. The M0 spike hit this
+in teardown. It belongs in the runbook (§13), and `local-rwx uninstall` should enforce it.
+
+### Volume binding mode — differs per mode, and getting it wrong breaks scheduling
+
+- `shared` / `dedicated` → `Immediate`. Any node can mount over the network, so there is
+  nothing to wait for. (This is what ships today.)
+- `hostpath` → **must be `WaitForFirstConsumer`.** The data is reachable from exactly one
+  node, so the volume cannot be bound before the scheduler has placed the pod. Binding
+  immediately would pin the volume to a node the pod may never be scheduled to, and the pod
+  hangs unschedulable. This is why W3 needs a **second StorageClass**, not just a parameter.
+
+### Ownership and permissions
+
+The most common support question every hostPath/NFS provisioner gets. Decide it, do not
+leave it to chance:
+
+- Backing directories are created `0777` by default, which works with `rootSquash` on for
+  the overwhelming majority of workloads.
+- StorageClass params `dirMode`, `uid`, `gid` for the rest.
+- Document how this interacts with pod `fsGroup` — over NFS, `fsGroup` does not recursively
+  chown the way it does for block volumes, and users will hit that.
+- `rootSquash: "false"` stays available and stays documented as a cross-tenant escalation
+  vector (§ Security).
+
+### Server pod lifecycle
+
+- **Deployment strategy `Recreate`**, never RollingUpdate: two Ganesha pods must not hold the
+  same hostPath and port. Shipped.
+- **A readiness probe on 2049/TCP is required.** Without one the pod joins the Service the
+  moment the container starts, before Ganesha has bound the port, so mounts in that window
+  fail. **Not shipped today — M2 must add it.** No liveness probe: restarting a busy NFS
+  server on a probe timeout turns a slow moment into an outage.
+- **Resource requests are required.** The server pod currently has none, which makes it
+  BestEffort — *the first thing the kubelet evicts under node memory pressure*, taking every
+  volume on that node with it. **Not shipped today — M2 must add it**: requests sized from
+  the measured RSS, and a generous limit or none, because an OOMKill here is an outage.
+- **Idle server GC**: a shared server stays as long as any PV references its node, protected
+  by the finalizer. When the last one is deleted, remove the Deployment, Service and PDB
+  after a grace period (default 10m, configurable) so churn does not thrash them.
+- **Upgrading the server image is a pause, not an outage** — stable fsid plus persisted
+  recovery state make it so. Test that explicitly on every release, the same way M1 tests
+  restart.
 
 ### Storage node selection
 
@@ -376,7 +457,7 @@ Go, `sigs.k8s.io/sig-storage-lib-external-provisioner/v10` + `controller-runtime
 
 **M1 — MVP v0.1.0 (1–2w)**: `mode=shared`, provision/delete + archive, **all seven correctness constraints from §5** (ClusterIP in PV, Service/Deployment finalizers, stable persisted shared-export fsid, persisted recovery state, single export + subdir, pinned server + PDB, NetworkPolicy example), all-in-one manifest, README with the 3-box comparison, e2e in kind incl. a server-restart test that asserts no `ESTALE`.
 
-**M2 — v0.2.0**: `mode=dedicated`, node selection + affinity, preflight agent, **`mode=hostpath` (RWO node-local, §4)**, Helm chart, kustomize, multi-arch release, metrics (`/metrics`: volumes, bytes, mount errors).
+**M2 — v0.2.0**: `mode=dedicated`, node selection + affinity, preflight agent, **`mode=hostpath` + its own `WaitForFirstConsumer` StorageClass (§4, §5)**, explicit `mountOptions` defaults, server readiness probe + resource requests, idle-server GC, ownership params, quieter Ganesha image (drop the unused D-Bus/Kerberos/rpcbind noise) and documented effective capability set, Helm chart, kustomize, multi-arch release, metrics (`/metrics`: volumes, bytes, mount errors).
 
 **M3 — v0.3.0**: benchmark published (§3), capacity enforcement (`loop` / `xfsquota`), resize, tuning docs (NFS opts, ganesha cache), compatibility matrix — k3s, RKE2, Talos, kubeadm, EKS-on-metal × kube-proxy/Cilium/Calico — verifying NFS client presence *and* ClusterIP reachability from host netns.
 
@@ -413,4 +494,76 @@ Go, `sigs.k8s.io/sig-storage-lib-external-provisioner/v10` + `controller-runtime
 - `docs/troubleshooting.md` — mount hangs (missing client), `ESTALE`, PSA rejection,
   ClusterIP unreachable from host, node drain behaviour.
 - `docs/security.md` — the `sec=sys` reality, NetworkPolicy examples, when to use `dedicated`.
+- `docs/runbook.md` and `docs/migration.md` — see §13.
 - `docs/benchmarks.md` — §3 numbers once measured, with the reproduction script.
+
+## 12. Compatibility and support policy
+
+§2 concluded the differentiator is *being maintained*. That is a promise, and an unkept one
+is worse than never making it. So write the promise down and keep it small enough to hold:
+
+- **Kubernetes n-2**, tested in CI against each supported minor. State the minimum in the
+  README and fail install cleanly below it, rather than failing mysteriously at provision.
+- **Distros in the matrix**: kind (CI), k3s, RKE2, Talos, kubeadm, EKS-on-metal.
+  For each, verify NFS client presence *and* ClusterIP reachability from the host netns —
+  the two things §5.1 depends on.
+- **CNI matrix**: kube-proxy iptables, IPVS, and Cilium with kube-proxy replacement. Cilium
+  is the one most likely to break host-netns ClusterIP access; test it, do not assume.
+- **SemVer, and `PV.spec.nfs` compatibility is the hard boundary.** Any change to ClusterIP
+  allocation, path layout, or fsid derivation is a breaking change even if the Go API is
+  untouched, because it can strand existing volumes.
+- **Upgrade testing is a release gate**, every release: install N-1, provision, upgrade,
+  assert the volume is still mounted and writable.
+- **Support commitments**: triage new issues within a week, security reports within 48h,
+  a release at least quarterly even if it only bumps dependencies. If these cannot be met,
+  lower them in the README rather than quietly missing them.
+- **Apache-2.0, DCO** (not a CLA), CONTRIBUTING and a code of conduct from day one.
+
+## 13. Operations: runbook and migration
+
+`docs/runbook.md` — each entry needs the exact commands, tested:
+
+- **Storage node permanently dead.** The data is on its disk. Recovery is physical: move the
+  disk or restore a copy onto a replacement node, label it, then re-point the volume. Write
+  the honest version — for some users the answer is "restore from backup", and they need to
+  know that *before* the node dies, not after.
+- **Node drain.** Draining the server's node stops every volume it serves. Cordon, move
+  consumers, then drain. Explain what a hard mount does while it waits.
+- **Disk full.** Without capacity enforcement (default), one PVC can consume the node's
+  disk and take down every other volume on it — plus the kubelet. Ship a free-space metric
+  and an alerting rule, and refuse to provision below a floor.
+- **Server OOMKilled / evicted.** Symptoms, why requests matter (§5), how to recover.
+- **`ESTALE` after a restart.** Should be impossible by design; if it happens the fsid or
+  recovery state is wrong. Say what to collect before restarting anything.
+- **Uninstall.** Consumers first, then servers, then the controller. Reverse order leaves
+  hung mounts that survive a reboot.
+
+`docs/migration.md`:
+
+- **From local-path-provisioner** → `hostpath` mode. Same shape, so this should be a
+  documented PV-adoption procedure, not a data copy.
+- **From nfs-subdir-external-provisioner / the archived OpenEBS provisioner** → adopt an
+  existing directory tree instead of copying terabytes. An `--adopt` path that creates PVs
+  over existing data is worth building; it is the cheapest way to win their users.
+- **To Longhorn**, when someone outgrows us. Documenting the exit honestly is a trust
+  signal, and it costs nothing.
+
+## 14. Plan changelog
+
+Reality corrects the plan; the plan does not get to be wrong quietly.
+
+- **2026-09-01, M0** — Pod Security: the plan claimed `baseline` sufficed. The spike proved
+  `baseline` rejects **both** the hostPath and the two capability additions. Server pods need
+  a `privileged`-enforced namespace or an exemption, while the container itself stays
+  non-privileged. §5 corrected.
+- **2026-09-01, M0** — fsid: the plan said "derive from PV UID". That is right for
+  `dedicated` (one export per PV) and wrong for `shared` (one export for many PVs). Shared
+  mode now generates one export identity and persists it on the backing hostPath. §5.3
+  corrected.
+- **2026-09-01, M0** — capabilities: dropping all runtime defaults breaks Ganesha's VFS FSAL
+  (`set_threadgroups`). The effective set is runtime defaults plus the two additions, and M2
+  owes users the exact list.
+- **2026-09-01, source review** — three gaps found in the shipped M1 code and folded into
+  M2: no `mountOptions` on the StorageClass, no readiness probe on the server, and no
+  resource requests on the server pod (BestEffort QoS — first to be evicted, taking every
+  volume on the node with it).
