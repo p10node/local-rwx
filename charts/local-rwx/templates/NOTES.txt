@@ -1,0 +1,5 @@
+local-rwx is installed.
+
+Create a PVC with storageClassName: local-rwx and accessModes: [ReadWriteMany].
+The server namespace intentionally enforces privileged Pod Security admission,
+but generated Ganesha containers are non-privileged and add only the required capabilities.
