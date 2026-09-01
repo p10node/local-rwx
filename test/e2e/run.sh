@@ -2,6 +2,7 @@
 set -euo pipefail
 
 cluster=${LOCAL_RWX_E2E_CLUSTER:-local-rwx-e2e}
+node_image=${LOCAL_RWX_E2E_NODE_IMAGE:-}
 context=kind-$cluster
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 results=${LOCAL_RWX_E2E_RESULTS:-$root/.tmp/e2e}
@@ -128,20 +129,28 @@ docker build -t "$tools_image" -f "$root/hack/spike/tools.Dockerfile" "$root"
 
 printf '\n== fresh three-node cluster ==\n'
 cleanup
-kind create cluster --name "$cluster" --config "$root/test/e2e/kind.yaml" --wait 120s
+kind_create=(kind create cluster --name "$cluster" --config "$root/test/e2e/kind.yaml" --wait 120s)
+if [ -n "$node_image" ]; then
+  kind_create+=(--image "$node_image")
+fi
+"${kind_create[@]}"
 kind load docker-image --name "$cluster" "$controller_image" "$server_image" "$tools_image"
 for node in "$cluster-worker" "$cluster-worker2"; do
   installed=false
-  for attempt in 1 2 3; do
-    if docker exec "$node" sh -c 'timeout 180 apt-get -o Acquire::Retries=3 update >/dev/null && timeout 180 env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends nfs-common >/dev/null'; then
-      installed=true
-      break
-    fi
-    printf 'retrying nfs-common install on %s (attempt %s)\n' "$node" "$attempt" >&2
-    sleep 2
-  done
+  if docker exec "$node" test -x /sbin/mount.nfs || docker exec "$node" test -x /usr/sbin/mount.nfs; then
+    installed=true
+  else
+    for attempt in 1 2 3; do
+      if docker exec "$node" sh -c 'timeout 180 apt-get -o Acquire::Retries=3 update >/dev/null && timeout 180 env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends nfs-common >/dev/null'; then
+        installed=true
+        break
+      fi
+      printf 'retrying nfs-common install on %s (attempt %s)\n' "$node" "$attempt" >&2
+      sleep 2
+    done
+  fi
   [ "$installed" = true ] || fail "could not install nfs-common on $node after three attempts"
-  docker exec "$node" test -x /sbin/mount.nfs
+  docker exec "$node" sh -c 'test -x /sbin/mount.nfs || test -x /usr/sbin/mount.nfs'
 done
 kubectl --context "$context" wait nodes --all --for=condition=Ready --timeout=120s
 
@@ -269,9 +278,12 @@ printf '\n== immutable ClusterIP recovery ==\n'
 kubectl --context "$context" -n "$server_ns" patch service "$protected_service" --type=merge -p='{"metadata":{"finalizers":[]}}'
 with_timeout 60 kubectl --context "$context" -n "$server_ns" wait --for=delete service/"$protected_service" --timeout=55s
 apply_claim_on_node blocked local-rwx "$restart_node"
-sleep 10
 [ "$(kubectl --context "$context" -n "$test_ns" get pvc blocked -o jsonpath='{.status.phase}')" != "Bound" ] || fail "ordinary provisioning replaced a missing immutable Service with a new ClusterIP"
-kubectl --context "$context" -n "$test_ns" get events --field-selector involvedObject.name=blocked -o json | python3 -c 'import json,sys; events=json.load(sys.stdin)["items"]; assert any("--recover" in e.get("message", "") for e in events), events' || fail "missing Service failure did not emit an actionable --recover PVC Event"
+event_deadline=$((SECONDS + 60))
+until kubectl --context "$context" -n "$test_ns" get events --field-selector involvedObject.name=blocked -o json | python3 -c 'import json,sys; events=json.load(sys.stdin)["items"]; assert any("--recover" in e.get("message", "") for e in events), events'; do
+  (( SECONDS < event_deadline )) || fail "missing Service failure did not emit an actionable --recover PVC Event"
+  sleep 2
+done
 pass "ordinary provisioning refuses to replace a missing immutable endpoint"
 kubectl --context "$context" -n "$controller_ns" patch deployment local-rwx-controller --type=json -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--recover"}]'
 kubectl --context "$context" -n "$controller_ns" rollout status deployment/local-rwx-controller --timeout=180s

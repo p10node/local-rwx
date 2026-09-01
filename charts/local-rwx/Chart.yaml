@@ -2,8 +2,8 @@ apiVersion: v2
 name: local-rwx
 description: ReadWriteMany volumes from local node disks through NFS-Ganesha
 type: application
-version: 0.1.0
-appVersion: "0.1.0"
+version: 0.3.0
+appVersion: "0.3.0"
 home: https://github.com/p10node/local-rwx
 sources:
   - https://github.com/p10node/local-rwx

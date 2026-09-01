@@ -1,6 +1,8 @@
 controller:
   image:
     repository: ghcr.io/p10node/local-rwx-controller
+    # Kept equal to the current generated manifest; the integration version bump
+    # updates both sources atomically so the default renders cannot drift.
     tag: v0.1.0
   nodeSelector: {}
   resources:

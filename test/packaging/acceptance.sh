@@ -12,7 +12,7 @@ tools_image=local-rwx-tools:packaging
 
 cleanup() {
   set +e
-  kubectl --context "$context" -n local-rwx-acceptance delete pod consumer --wait=true --ignore-not-found >/dev/null 2>&1
+  kubectl --context "$context" -n local-rwx-acceptance delete pod consumer --force --grace-period=0 --wait=false --ignore-not-found >/dev/null 2>&1
   kind delete cluster --name "$cluster"
 }
 trap cleanup EXIT
@@ -26,7 +26,11 @@ docker build -t "$tools_image" -f "$root/hack/spike/tools.Dockerfile" "$root"
 echo "== create fresh kind cluster: $scenario =="
 kind create cluster --name "$cluster" --config "$root/test/packaging/kind.yaml" --wait 120s
 kind load docker-image --name "$cluster" "$controller_image" "$server_image" "$tools_image"
-docker exec "$cluster-worker" sh -c 'apt-get -o Acquire::Retries=3 update >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends nfs-common >/dev/null'
+for node in "$cluster-worker" "$cluster-worker2"; do
+  if ! docker exec "$node" test -x /usr/sbin/mount.nfs; then
+    docker exec "$node" sh -c 'apt-get -o Acquire::Retries=3 update >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends nfs-common >/dev/null'
+  fi
+done
 
 case "$scenario" in
   manifest)
@@ -36,7 +40,7 @@ case "$scenario" in
     helm install local-rwx "$root/charts/local-rwx" --kube-context "$context" -n local-rwx --create-namespace
     ;;
   kustomize)
-    kustomize build "$root/deploy/kustomize/base" | kubectl --context "$context" apply -f -
+    kustomize build "$root/deploy/kustomize" | kubectl --context "$context" apply -f -
     ;;
 esac
 kubectl --context "$context" -n local-rwx-system rollout status deployment/local-rwx-controller --timeout=180s
@@ -88,7 +92,8 @@ if [ "$scenario" = upgrade ]; then
   server_name=$(kubectl --context "$context" -n local-rwx-server get deployment -l app.kubernetes.io/name=local-rwx-server -o jsonpath='{.items[0].metadata.name}')
   consumer_uid=$(kubectl --context "$context" -n local-rwx-acceptance get pod consumer -o jsonpath='{.metadata.uid}')
   consumer_restarts=$(kubectl --context "$context" -n local-rwx-acceptance get pod consumer -o jsonpath='{.status.containerStatuses[0].restartCount}')
-  fsid_before=$(docker exec "$cluster-worker" cat /var/lib/local-rwx/.local-rwx/shared-export-fsid)
+  server_node=$(kubectl --context "$context" get pv "$pv" -o jsonpath='{.metadata.annotations.local-rwx\.p10node\.io/node}')
+  fsid_before=$(docker exec "$server_node" cat /var/lib/local-rwx/.local-rwx/shared-export-fsid)
   docker tag "$server_image" ghcr.io/p10node/local-rwx-server:upgrade
   kind load docker-image --name "$cluster" ghcr.io/p10node/local-rwx-server:upgrade
   echo "== helm upgrade server image =="
@@ -103,7 +108,7 @@ if [ "$scenario" = upgrade ]; then
     sleep 2
   done
   kubectl --context "$context" -n local-rwx-server rollout status deployment/"$server_name" --timeout=180s
-  test "$(docker exec "$cluster-worker" cat /var/lib/local-rwx/.local-rwx/shared-export-fsid)" = "$fsid_before"
+  test "$(docker exec "$server_node" cat /var/lib/local-rwx/.local-rwx/shared-export-fsid)" = "$fsid_before"
   test "$(kubectl --context "$context" -n local-rwx-acceptance get pod consumer -o jsonpath='{.metadata.uid}')" = "$consumer_uid"
   test "$(kubectl --context "$context" -n local-rwx-acceptance get pod consumer -o jsonpath='{.status.containerStatuses[0].restartCount}')" = "$consumer_restarts"
   test "$(kubectl --context "$context" -n local-rwx-acceptance exec consumer -- cat /data/acceptance.txt)" = "$value"
