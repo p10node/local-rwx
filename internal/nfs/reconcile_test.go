@@ -219,6 +219,7 @@ func TestValidateRejectsRemovedEndpointFinalizers(t *testing.T) {
 
 func TestValidateRejectsPodTemplateCoordinateDrift(t *testing.T) {
 	privileged := true
+	unmaskedProc := corev1.UnmaskedProcMount
 	tests := map[string]func(*appsv1.Deployment){
 		"node affinity": func(dep *appsv1.Deployment) {
 			dep.Spec.Template.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms[0].MatchFields[0].Values[0] = "worker-b"
@@ -248,6 +249,12 @@ func TestValidateRejectsPodTemplateCoordinateDrift(t *testing.T) {
 		"server command": func(dep *appsv1.Deployment) {
 			dep.Spec.Template.Spec.Containers[0].Command = []string{"sleep"}
 			dep.Spec.Template.Spec.Containers[0].Args = []string{"3600"}
+		},
+		"export subpath": func(dep *appsv1.Deployment) {
+			dep.Spec.Template.Spec.Containers[0].VolumeMounts[0].SubPath = ".local-rwx"
+		},
+		"unmasked proc": func(dep *appsv1.Deployment) {
+			dep.Spec.Template.Spec.Containers[0].SecurityContext.ProcMount = &unmaskedProc
 		},
 	}
 	for name, drift := range tests {

@@ -331,12 +331,14 @@ func hasExportMount(mounts []corev1.VolumeMount) bool {
 	if len(mounts) != 1 {
 		return false
 	}
-	for _, mount := range mounts {
-		if mount.Name == "data" && mount.MountPath == "/export" && !mount.ReadOnly {
-			return true
-		}
+	mount := mounts[0]
+	if mount.MountPropagation != nil && *mount.MountPropagation != corev1.MountPropagationNone {
+		return false
 	}
-	return false
+	if mount.RecursiveReadOnly != nil && *mount.RecursiveReadOnly != corev1.RecursiveReadOnlyDisabled {
+		return false
+	}
+	return mount.Name == "data" && mount.MountPath == "/export" && !mount.ReadOnly && mount.SubPath == "" && mount.SubPathExpr == ""
 }
 
 func hasEnvValue(env []corev1.EnvVar, name, value string) bool {
@@ -350,6 +352,9 @@ func hasEnvValue(env []corev1.EnvVar, name, value string) bool {
 
 func safeServerSecurityContext(security *corev1.SecurityContext) bool {
 	if security == nil || security.Privileged == nil || *security.Privileged || security.AllowPrivilegeEscalation == nil || *security.AllowPrivilegeEscalation || security.SeccompProfile == nil || security.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault || security.Capabilities == nil {
+		return false
+	}
+	if security.SELinuxOptions != nil || security.WindowsOptions != nil || security.RunAsUser != nil || security.RunAsGroup != nil || security.RunAsNonRoot != nil || security.ReadOnlyRootFilesystem != nil || security.AppArmorProfile != nil || (security.ProcMount != nil && *security.ProcMount != corev1.DefaultProcMount) {
 		return false
 	}
 	add := security.Capabilities.Add
