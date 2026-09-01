@@ -38,7 +38,6 @@ func (f *fakeServer) Recover(_ context.Context, _, _ string, _ bool, clusterIP s
 
 type fakeDirectories struct {
 	ensure, remove int
-	archived       bool
 }
 
 func (f *fakeDirectories) Ensure(context.Context, string, string, string, string) error {
