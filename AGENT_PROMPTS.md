@@ -1,0 +1,242 @@
+# Agent worker prompts
+
+Prompts to hand to implementation agents for [PLAN.md](PLAN.md). One worker = one prompt.
+Every prompt is self-contained: paste **§0 Preamble + the worker's section** as a single message.
+
+Order and parallelism:
+
+```
+W0 spike ──> W1 controller MVP ──┬──> W2 packaging      (parallel after W1 skeleton exists)
+                                 ├──> W3 modes          (needs W1 merged)
+                                 └──> W4 benchmarks     (needs W1 + W3)
+W5 review runs against every PR.
+```
+
+## 0. Preamble — paste at the top of every worker prompt
+
+```text
+PROJECT: local-rwx — a Kubernetes storage provisioner giving ReadWriteMany volumes from
+local node disks, via NFS-Ganesha. Simpler than Longhorn (no replication), one step past
+local-path (which is RWO only). Repo root: the current working directory. Read PLAN.md
+first and treat it as the spec; it is authoritative over your own preferences.
+
+STACK (already decided, do not relitigate):
+- Go, controller-runtime + sigs.k8s.io/sig-storage-lib-external-provisioner/v10
+- NFS-Ganesha in a pod, NFSv4.1 ONLY, single port 2049/TCP. No v3, no rpcbind/statd/mountd.
+- In-tree `nfs` PV source. No CSI driver until M4.
+- Images ghcr.io/p10node/local-rwx-{controller,server}, multi-arch amd64 + arm64.
+
+NON-NEGOTIABLE CORRECTNESS RULES (PLAN.md §5). Violating any of these is a broken product,
+not a style issue:
+1. PV.spec.nfs.server MUST be the Service ClusterIP, never a DNS name — kubelet mounts from
+   the host network namespace and cannot resolve cluster DNS.
+2. PV.spec.nfs is immutable, so the Service is load-bearing state. Put a finalizer on the
+   Service and the server Deployment; record the ClusterIP in a PV annotation.
+3. Every export gets a deterministic fsid derived from the PV UID. A restart must not
+   produce ESTALE.
+4. Ganesha's NFSv4 recovery state persists on the backing hostPath.
+5. `shared` mode = ONE export + subdir per PVC. Provisioning must never reconfigure,
+   reload, or restart Ganesha.
+6. The server pod is pinned to the node holding the data, with a PDB and
+   priorityClassName: system-cluster-critical.
+7. The server needs CAP_DAC_READ_SEARCH + CAP_SYS_RESOURCE. Never `privileged: true`.
+   Our namespace ships the Pod Security `baseline` label.
+
+HOUSE RULES:
+- Zero-config must keep working: `kubectl apply` one file, then a RWX PVC binds, with no
+  user input. Any new knob gets a working default.
+- Unprivileged by default. Anything needing CAP_SYS_ADMIN is opt-in and off by default.
+- No fabricated performance numbers anywhere — in code comments, docs, or commit messages.
+  A number ships only if a committed script reproduces it.
+- Errors reach the user as Kubernetes Events on the PVC, in plain language naming the fix.
+  "permission denied" is not an acceptable user-facing error.
+- Small, reviewable commits. Conventional commit messages.
+- If the plan is wrong, say so in your report and propose the change; do not silently
+  diverge from it.
+
+REPORT BACK: what you built, the exact commands you ran to verify it, their real output,
+and anything you could not finish. Never claim a test passed without pasting its output.
+```
+
+## W0 — Data-path spike (1–2 days, blocks everything)
+
+```text
+GOAL: prove the data path before any controller code exists. If Ganesha in a pod cannot
+serve RWX off a hostPath cleanly, the whole plan changes — find that out now, cheaply.
+
+BUILD:
+1. build/server/Dockerfile — nfs-ganesha, pinned version, multi-arch, VFS FSAL, NFSv4.1
+   only, exporting /export. Keep it as small as you reasonably can and record the final
+   image size.
+2. build/server/ganesha.conf template — v4.1 only, one export of /export, explicit fsid,
+   recovery state under /export/.local-rwx/ganesha-recov, root_squash on.
+3. hack/spike/ — kind config for a 3-node cluster, plus manifests: the server Deployment
+   (nodeAffinity onto one node, hostPath /var/lib/local-rwx, the two capabilities, no
+   privileged), a Service on 2049/TCP, a PV using the Service ClusterIP, a PVC, and two
+   consumer Deployments forced onto two different nodes.
+4. hack/spike/run.sh — creates the cluster, applies everything, runs the checks below,
+   prints PASS/FAIL per check, exits non-zero on failure.
+
+CHECKS THAT MUST PASS (this is the deliverable, not the yaml):
+a. Two pods on two different nodes mount the same PVC RWX. Pod A writes, pod B reads it.
+b. Locking works across nodes: `flock` from both pods, second blocks until first releases.
+c. Kill the Ganesha pod. After it comes back on the same node, both consumer pods keep
+   working WITHOUT restarting. No ESTALE in their logs. This is the fsid test — if it
+   fails, fix the fsid before continuing.
+d. Kubelet can mount using the ClusterIP from the host netns. Also record what happens
+   with a DNS name instead, so the docs can state it as fact.
+e. Data survives deleting and recreating the server Deployment (Service untouched).
+
+MEASURE AND WRITE DOWN (raw numbers, no marketing):
+- Ganesha pod RSS at idle and under a 4k fio load.
+- fio 4k randread/randwrite p50/p95/p99 from a pod on the data node and from a remote node.
+- Same fio against a plain hostPath volume, as the ceiling.
+
+OUT OF SCOPE: no Go code, no controller, no Helm, no CSI. Yaml and shell only.
+
+DELIVERABLE: the files above plus docs/spike-results.md containing the check results, the
+measurements, and an explicit recommendation — proceed, or change the plan (say how).
+```
+
+## W1 — Controller MVP (v0.1.0)
+
+```text
+GOAL: ship M1 from PLAN.md §9. A user applies one manifest, creates a RWX PVC, and gets a
+working shared volume. Depends on W0 having passed.
+
+BUILD:
+- cmd/controller/ — leader-elected Deployment, healthz/readyz, structured logging, --version.
+- internal/provisioner/ — PVC -> pick node -> ensure server -> mkdir subdir -> create PV.
+  Delete -> archive or remove.
+- internal/nfs/ — server Deployment + Service reconcile, finalizers, ClusterIP bookkeeping,
+  export config rendering.
+- internal/node/ — node selection: `local-rwx.p10node.io/storage=true` label, else any
+  schedulable node; explicit override via StorageClass `nodeName` param or the PVC
+  annotation `local-rwx.p10node.io/node`.
+- deploy/manifest/local-rwx.yaml — namespace (Pod Security baseline), RBAC, controller,
+  StorageClass, NetworkPolicy example. Generated, with the generator committed.
+
+BEHAVIOUR:
+- StorageClass params: mode=shared (only mode this milestone), path=/var/lib/local-rwx,
+  archiveOnDelete=true, rootSquash=true.
+- reclaimPolicy Delete + archiveOnDelete=true -> move to archived-<ns>-<pvc>-<timestamp>/.
+  Deleting user data must be a deliberate act.
+- Every failure path emits an Event on the PVC saying what is wrong and what to do.
+- Metrics endpoint with: volumes by state, provision/delete latency, reconcile errors.
+
+TESTS — required, and the e2e ones are what actually matter:
+- Unit tests for node selection, path building, fsid derivation, archive naming.
+- test/e2e on kind, 3 nodes, asserting:
+  * RWX PVC binds and two pods on different nodes share it
+  * server restart -> no ESTALE, no pod restart needed (W0 check c, now automated)
+  * PVC delete with archiveOnDelete=true keeps the data, and with false removes it
+  * controller restart mid-provision does not duplicate or orphan resources
+  * deleting the Service is blocked by the finalizer while PVs still reference it
+- CI runs unit + e2e on every PR.
+
+DO NOT: implement dedicated/hostpath modes, capacity enforcement, CSI, or Helm here.
+Those are W2 and W3. Keep this milestone small enough to actually finish.
+```
+
+## W2 — Packaging and release (parallel with W3)
+
+```text
+GOAL: all three install paths from PLAN.md §7 work from a clean cluster, and a tagged
+release produces everything automatically.
+
+BUILD:
+- charts/local-rwx/ — Helm chart. Values for image tags, storage path, node selector,
+  resources, mode defaults, PSA label, NetworkPolicy toggle. `helm template` output must
+  match the plain manifest for equivalent values; add a test asserting that.
+- deploy/kustomize/{base,overlays/{default,k3s,talos}}.
+- .github/workflows/ci.yaml — lint, unit, e2e on kind, chart lint, `kubectl apply --dry-run`
+  on the generated manifest.
+- .github/workflows/release.yaml — on tag: multi-arch images to ghcr.io, the all-in-one
+  manifest attached to the GitHub release, chart pushed to oci://ghcr.io/p10node/charts,
+  SBOM, cosign signatures, generated changelog.
+
+ACCEPTANCE — run each on a fresh kind cluster and paste the output:
+1. kubectl apply -f <released manifest URL or local file>, then a RWX PVC binds.
+2. helm install from the local chart, same result.
+3. kustomize build deploy/kustomize/base | kubectl apply -f -, same result.
+4. helm upgrade from the previous chart version keeps existing PVs mounted and working.
+   This one matters most — an upgrade that breaks live volumes is the worst bug we can ship.
+
+DO NOT invent new configuration knobs. Expose what the controller already supports.
+```
+
+## W3 — `dedicated` and `hostpath` modes (v0.2.0)
+
+```text
+GOAL: complete the mode set so one StorageClass family covers the whole cluster
+(PLAN.md §4). Depends on W1.
+
+BUILD:
+- mode=dedicated: one Ganesha Deployment + Service per PVC, same finalizer and ClusterIP
+  discipline as shared. Correct GC when the PVC goes away. Verify the pod count scales as
+  expected and document the per-volume memory cost measured, not guessed.
+- mode=hostpath: no NFS at all. A node-local PV with nodeAffinity, RWO. This is the mode
+  for MongoDB, Redis, Postgres, Kafka — apps that already replicate themselves and must not
+  pay storage-level replication. Must be a drop-in alternative to local-path-provisioner.
+- Warning Event when a PVC targeting an NFS-backed class carries a known-database label
+  (app.kubernetes.io/name in mongodb, redis, postgresql, mysql, mariadb, etcd), pointing at
+  hostpath mode. A HINT ONLY — never block provisioning on a heuristic.
+- local-rwx-agent DaemonSet: preflight that `mount.nfs` exists and reports NFSv4 support,
+  emitting a clear Event and a metric when it does not; report free space per node for
+  selection.
+
+TESTS: e2e per mode; a StatefulSet with 3 replicas on hostpath mode each getting its own
+volume; dedicated-mode volumes proven isolated by NetworkPolicy.
+
+DOCS: docs/modes.md with the workload table from PLAN.md §4, and the database-on-NFS
+warning stated plainly with the reason (WiredTiger unsupported on remote filesystems;
+Postgres/SQLite fsync and locking hazards over NFS).
+```
+
+## W4 — Benchmark harness (blocks v0.3.0)
+
+```text
+GOAL: replace PLAN.md §3's hypothesis table with measured numbers, or correct the plan
+where reality disagrees. Depends on W1 + W3.
+
+BUILD test/bench/:
+- One script, one command, running on a 3-node cluster (kind for smoke, real nodes for
+  published numbers). Records cluster facts: node hardware, kernel, CNI, disk model.
+- Matrix: hostPath (ceiling) | local-path | local-rwx shared | local-rwx dedicated |
+  Longhorn RWX 3 replicas | Longhorn RWX 1 replica. The 1-replica row isolates NFS overhead
+  from replication cost — do not omit it, it is what makes the comparison honest.
+- Workloads: fio 4k randread, 4k randwrite, 1M seqread, iodepth 1 and 32, with
+  --latency_percentiles; plus a small-file metadata test.
+- Placement: consumer on the data node AND on a remote node. Report both.
+- Cold-cache discipline: drop_caches between runs, on both client and server. Also run a
+  deliberately warm-cache pass — the cache-hit row where local-rwx and Longhorn are equal
+  must be published, not hidden.
+- Report p50/p95/p99. Never report averages.
+
+DELIVERABLE: docs/benchmarks.md — methodology, raw results, and the reproduction command.
+If the numbers contradict PLAN.md §3's predictions, update §3 and say plainly that the
+prediction was wrong. The credibility of this project rests on that table being trustworthy.
+```
+
+## W5 — Reviewer (run per PR)
+
+```text
+GOAL: review this PR against PLAN.md. Report findings ranked by severity; do not rewrite
+the code unless asked.
+
+CHECK IN THIS ORDER:
+1. The seven correctness rules in §0 above. A violation is a blocker, full stop.
+2. Does zero-config still work? Would `kubectl apply` + a RWX PVC still succeed with no
+   user input?
+3. Any new privilege — a capability, hostPath, RBAC verb? Justify or reject. Cluster-wide
+   RBAC additions get special scrutiny.
+4. User-facing failure modes: does every error path produce an Event a human can act on?
+5. Upgrade safety: could this change break volumes provisioned by the previous version?
+   PV.spec.nfs is immutable — anything that changes ClusterIP allocation, path layout, or
+   fsid derivation is a data-access-loss bug.
+6. Any performance claim without a committed reproduction script.
+7. Test coverage of the failure paths, not just the happy path.
+
+Report each finding as: file:line, what breaks, and the concrete input or sequence that
+triggers it. Skip style nits; the linter owns those.
+```

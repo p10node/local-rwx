@@ -1,0 +1,406 @@
+# local-rwx — Plan
+
+> RWX volumes for Kubernetes. Simpler than Longhorn, one step past local-path.
+
+## 1. Positioning
+
+The one-line version:
+
+```
+local-path : data on 1 node  ->  ReadWriteOnce   (pods must land on that node)
+local-rwx  : data on 1 node  ->  ReadWriteMany   (pods anywhere, served over NFS)
+longhorn   : data on N nodes ->  ReadWriteMany   (replicated, survives node loss)
+```
+
+The jump from local-path to local-rwx is *access*, not *replication*. The jump from
+local-rwx to Longhorn is *replication*. Anyone who needs the second jump should use
+Longhorn — this project will not pretend to cover it.
+
+|                  | local-path-provisioner | **local-rwx**                 | Longhorn                      |
+|------------------|------------------------|-------------------------------|-------------------------------|
+| Data lives on    | 1 node                 | **1 node**                    | N nodes (replicas)            |
+| Consumers on     | 1 node                 | **any node**                  | any node                      |
+| Data path        | hostPath               | local disk + NFSv4            | distributed block + replicas  |
+| Access modes     | RWO                    | **RWX / RWO / ROX**           | RWX (via share-manager) / RWO |
+| HA / replication | no                     | no (phase 2: async mirror)    | yes (sync replicas)           |
+| Components       | 1 DaemonSet            | 1 controller + N server pods  | 10+ pods, engine, manager, UI |
+| Install          | 1 manifest             | **1 manifest**                | Helm + prereqs                |
+| Overhead         | ~0                     | low (~100–200 Mi/server, TBM) | high                          |
+| Target           | dev, single node       | homelab, edge, small prod, CI | prod HA                       |
+
+Pitch: *"I just need `ReadWriteMany` on my own disks, not a storage system."*
+
+## 2. Prior art (checked 2026-09-01)
+
+The idea is **not new**. Every piece exists somewhere; nothing ships it as one
+batteries-included, maintained package. That gap is the reason to build.
+
+| Project                                                                                                                                       | ★    | Status                              | What it does                                                                                               | Gap                                                                                                                                   |
+|-----------------------------------------------------------------------------------------------------------------------------------------------|------|-------------------------------------|------------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------|
+| [openebs-archive/dynamic-nfs-provisioner](https://github.com/openebs-archive/dynamic-nfs-provisioner)                                         | 175  | **archived** (last push 2024-05-29) | NFS server per PVC on top of a backing PVC → RWX. *Closest match to this design.*                          | Dead. Archived in the OpenEBS legacy cleanup (org consolidated on LocalPV + Mayastor), not because the design was wrong               |
+| [kubernetes-sigs/nfs-ganesha-server-and-external-provisioner](https://github.com/kubernetes-sigs/nfs-ganesha-server-and-external-provisioner) | 481  | alive, **alpha** (push 2026-03-31)  | one ganesha pod + subdir provisioner                                                                       | Single static server you deploy yourself; no lifecycle, no node placement, no modes; deleting the deployment breaks every existing PV |
+| [kubernetes-sigs/nfs-subdir-external-provisioner](https://github.com/kubernetes-sigs/nfs-subdir-external-provisioner)                         | 3.0k | alive                               | subdir per PVC                                                                                             | **Requires an NFS server you already run.** Doesn't create storage                                                                    |
+| [kubernetes-csi/csi-driver-nfs](https://github.com/kubernetes-csi/csi-driver-nfs)                                                             | 1.3k | alive, healthy                      | CSI for NFS, subdir provisioning                                                                           | Same: bring your own server (ships only an example server yaml)                                                                       |
+| [rook/nfs](https://github.com/rook/nfs)                                                                                                       | 32   | **archived** 2023                   | NFS operator                                                                                               | Dead                                                                                                                                  |
+| Longhorn RWX                                                                                                                                  | 8.0k | alive                               | share-manager pod per RWX volume — same architecture, plus replication                                     | Whole distributed storage system to get there                                                                                         |
+| local-path-provisioner                                                                                                                        | 2.9k | alive                               | RWO only ([#70](https://github.com/rancher/local-path-provisioner/issues/70): RWX explicitly out of scope) | No RWX                                                                                                                                |
+
+### Verdict
+
+Two of the closest implementations are archived; the closest live one is alpha and
+unmanaged. Nobody occupies "**`kubectl apply` one file, get a working RWX
+StorageClass off local disks, no external NFS server, no distributed storage system**".
+
+So the bet is **execution, not invention**:
+
+1. **Zero-config install** — the others make you supply a server or a backing PVC first.
+2. **Server lifecycle is the controller's job** — create, place, restart, GC. Nobody else does this outside Longhorn.
+3. **Modes in one StorageClass** (`shared` / `dedicated` / `hostpath`) — pick isolation vs pod count per workload.
+4. **Maintained + honest docs** — the archived projects died from neglect and unclear scope, not from bad architecture. Being alive is the differentiator.
+
+Non-goals, stated up front: no replication, no sync HA, no distributed FS. Those are
+Longhorn, Ceph, and Mayastor, and the README should link to them by name.
+
+## 3. Latency vs Longhorn — the shared-read case
+
+This is the section the README lives or dies on. Pods sharing one PVC are usually
+**read-heavy** (assets, models, configs, datasets, uploads), and there latency, not
+throughput, is what people feel.
+
+### The key structural fact
+
+Longhorn serves RWX **through NFS too** — a `share-manager` pod running Ganesha per RWX
+volume. So the NFS layer is *identical* on both sides. It cancels out. Every latency
+difference comes from what sits **under** the NFS server:
+
+```
+local-rwx   pod -> NFS client -> [net] -> ganesha -> local FS -> NVMe
+                                                     ^^^^^^^^^^^^^^^^ 1 hop
+
+longhorn    pod -> NFS client -> [net] -> ganesha -> block dev -> engine -> replica 1 -> NVMe
+RWX                                                                     +-> replica 2 -> [net] -> NVMe
+                                                                        +-> replica 3 -> [net] -> NVMe
+                                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                                                     userspace engine + synchronous replica fan-out
+```
+
+Longhorn's path is a strict **superset** of ours. It cannot be faster; it buys node-loss
+survival with those extra hops. That is the honest trade, and the whole pitch.
+
+### Where the gap shows up
+
+| Scenario                                     | local-rwx            | Longhorn RWX                                        | Gap                    |
+|----------------------------------------------|----------------------|-----------------------------------------------------|------------------------|
+| Repeat read, NFS client page cache hit       | no network at all    | no network at all                                   | **none** — both ~µs    |
+| Cold read (cache miss)                       | net RTT + local disk | net RTT + engine + possibly a *remote* replica read | moderate               |
+| Small random read, cache-hostile             | 1 disk hop           | engine + replica selection                          | moderate–large         |
+| **Write / fsync**                            | 1 local fsync        | fsync on **all** replicas, ack = slowest one        | **largest**            |
+| Metadata (stat, readdir) on many small files | ganesha → local FS   | ganesha → FS on block dev                           | small                  |
+| Node holding data dies                       | **volume down**      | volume survives                                     | Longhorn wins outright |
+
+Takeaway to write into the README: *if your pods mostly read shared data, you are paying
+Longhorn's replication latency on every cache miss and every write for a guarantee you
+may not need. If you need that guarantee, use Longhorn — it is the right tool.*
+
+### Client-side cache is the real win for shared reads
+
+For the read-many case, most requests should never reach the server. Tunables to ship as
+defaults and document:
+
+- `nconnect=4..8` — parallel TCP connections, removes head-of-line blocking on cold reads.
+- `actimeo` / `acregmin|acregmax` — attribute cache. Read-mostly data tolerates a long
+  window; ship a `readMostly: "true"` StorageClass param that sets a generous `actimeo`.
+- `ro` mounts for ROX consumers — lets the client cache far more aggressively.
+- `noatime`, `nodiratime` — kill pointless write traffic from readers.
+- NFSv4.1+ **delegations** — server hands the client authority, repeat reads go fully local.
+- Optional `fsc` + `cachefilesd` — on-disk client cache on the consumer node. Cold-read
+  latency drops to local-disk after first touch. Phase 3, gated behind a param.
+
+### Hypotheses to verify — no number ships until measured
+
+Order-of-magnitude expectations, 4k, to be confirmed or corrected by the benchmark below.
+**These are predictions, not results. Nothing here goes in the README unmeasured.**
+
+|                                | local-rwx   | Longhorn RWX                |
+|--------------------------------|-------------|-----------------------------|
+| read, client cache hit         | ~1–5 µs     | ~1–5 µs (same)              |
+| read, cold, same node as data  | ~100–200 µs | ~250–500 µs                 |
+| read, cold, cross node (10GbE) | ~200–400 µs | ~400–800 µs                 |
+| write + fsync                  | ~150–300 µs | ~600 µs–1.5 ms (3 replicas) |
+
+Directional prior: a [public comparison](https://medium.com/@saeed.b.67/comparing-longhorn-vs-localpath-performance-in-my-kubernetes-cluster-2ace7073f534)
+puts local-path at 6–8× (up to 17×) over Longhorn — but that is *hostPath* vs Longhorn,
+with no NFS in the path. Our NFS hop eats part of that lead. Do not quote it as ours.
+
+### Benchmark deliverable (M3, blocking for v0.3.0)
+
+`test/bench/` — one script, reproducible on a 3-node cluster, results in `docs/benchmarks.md`:
+
+- **Tools**: `fio` (4k randread / randwrite / seqread, iodepth 1 and 32, `--latency_percentiles`),
+  plus a small-file metadata test (`git clone` of a fixed repo, `ls -R` over 100k files).
+- **Matrix**: local-path (RWO floor) · local-rwx `shared` · local-rwx `dedicated` ·
+  Longhorn RWX (3 replicas) · Longhorn RWX (1 replica, isolates NFS from replication) ·
+  raw hostPath (absolute ceiling).
+- **Placement**: consumer on the data node *and* on a remote node — report both.
+- **Report p50 / p95 / p99, never averages.** Publish the cache-hit row as ~equal, loudly —
+  credibility comes from showing where we *don't* win.
+- Cold-cache discipline: `echo 3 > /proc/sys/vm/drop_caches` between runs, on both sides.
+- Re-run in CI on every minor release so the numbers cannot rot.
+
+## 4. Who this is for — replicate at exactly one layer
+
+> **Replication belongs at one layer, not two.** If the app already replicates, paying a
+> storage system to replicate underneath is double the disk, double the write latency,
+> and zero extra availability.
+
+A MongoDB replica set with 3 members already keeps 3 copies and already fails over on its
+own. Put it on Longhorn with 3 replicas and you now store **9 copies**, and every write
+waits for a synchronous storage fan-out to protect data the database was already
+protecting. The database's own election is faster and smarter than the storage layer's
+failover, because it understands the data.
+
+### But: these workloads want RWO, not RWX
+
+Important nuance, and the README must not fudge it. Mongo, Redis, Postgres, Kafka do
+**not** share a PVC — each pod gets its own via `volumeClaimTemplates`. So the piece of
+this project they need is `mode: hostpath` (node-local RWO), not the NFS path.
+
+| Workload                                             | Replicates itself? | Needs                | Right choice                                     |
+|------------------------------------------------------|--------------------|----------------------|--------------------------------------------------|
+| MongoDB replica set                                  | yes                | RWO per pod          | **`local-rwx` `mode: hostpath`** (or local-path) |
+| Redis Sentinel / Cluster                             | yes                | RWO per pod          | **`hostpath`**                                   |
+| Postgres w/ streaming replication (CloudNativePG)    | yes                | RWO per pod          | **`hostpath`**                                   |
+| Kafka, Elasticsearch, ClickHouse, Cassandra          | yes                | RWO per pod          | **`hostpath`**                                   |
+| Single Postgres, no replica, must survive node loss  | no                 | RWO                  | **Longhorn** — genuinely its job                 |
+| Nextcloud / WordPress media, user uploads            | n/a                | **RWX**              | **`local-rwx` `shared`**                         |
+| Airflow DAGs + logs, Jenkins/GitLab shared cache     | n/a                | **RWX**              | **`shared`**                                     |
+| ML datasets / model weights read by N inference pods | n/a                | **RWX**, read-mostly | **`shared`** + `readMostly` (§3)                 |
+| Shared scratch between pipeline stages               | n/a                | **RWX**              | **`shared`**                                     |
+
+### Do not run a database on the NFS-backed class
+
+Real data-integrity risk, not a style preference. MongoDB's WiredTiger is not supported on
+remote filesystems; Postgres and SQLite have well-known `fsync` and file-locking hazards
+over NFS. A stalled NFS server turns into hung I/O and a corrupt or wedged database, not a
+clean error.
+
+Actions:
+
+- Docs say it in bold, with the `hostpath` alternative next to it.
+- The controller emits a Warning Event when a PVC requesting the NFS-backed class carries
+  a known-DB label (`app.kubernetes.io/name in (mongodb, redis, postgresql, mysql, ...)`).
+  A hint, never a block — heuristics must not refuse valid workloads.
+
+### Consequence for the plan
+
+`mode: hostpath` is not a footnote — it is half the audience, and it is what makes
+"one StorageClass family for the whole cluster" true. **Move it from M3 to M2.** One
+install, one project: RWO node-local for apps that replicate themselves, RWX over NFS for
+data that is genuinely shared.
+
+## 5. Core design
+
+```
+PVC (RWX) ──> controller ──> mkdir /var/lib/local-rwx/pvc-<uid> on storage node
+                        └──> ensure NFS server (ganesha) exporting that path
+                        └──> create PV { nfs: { server: <svc ClusterIP>, path: /export/pvc-<uid> } }
+Pod A (node1) ─┐
+Pod B (node2) ─┴─> mount.nfs -> Service -> ganesha pod -> hostPath -> local disk
+```
+
+- **NFS-Ganesha (userspace)**, not kernel `nfsd` → no host kernel modules, many servers per
+  cluster, and it can run in a normal pod. Not privileged, but it does need
+  `CAP_DAC_READ_SEARCH` (serve files owned by many UIDs) and `CAP_SYS_RESOURCE` (raise
+  `nofile`) → the server namespace must be Pod Security **`baseline`**, not `restricted`.
+  Ship that label in our own namespace and document it; a `restricted` namespace will
+  reject the pod with a confusing error.
+- **NFSv4.1 only.** No v3 → only **one port, 2049/TCP**. No rpcbind, no statd, no mountd,
+  no NLM; locking is in-protocol. (The sigs provisioner exposes *12* ports for v3 compat —
+  dropping v3 is a real simplicity win and makes the Service and any firewall trivial.)
+- Node only needs the **NFS client** (`nfs-common` / `nfs-utils`); preflight DaemonSet checks
+  `mount.nfs` and emits a clear Event if missing.
+- MVP uses the **in-tree `nfs` PV source** → no CSI driver needed → ship in days, not weeks.
+  CSI comes in M4 (resize, snapshots, richer metrics).
+
+### Correctness constraints — get these wrong and volumes break in production
+
+These are the details that decide whether the project is trustworthy. They belong in M1,
+not in a later polish milestone.
+
+1. **The PV must hold the Service `ClusterIP`, never a DNS name.** kubelet mounts NFS from
+   the **host** network namespace, using the host's `/etc/resolv.conf` — which normally
+   cannot resolve `*.svc.cluster.local`. A DNS name here works on the developer's cluster
+   and fails on the user's. ClusterIP is reachable from host netns via kube-proxy /
+   Cilium host routing; add that to the compatibility matrix (§ M3) rather than assuming.
+2. **`PV.spec.nfs` is immutable, so the Service becomes load-bearing state.** If the Service
+   is deleted and recreated it gets a new ClusterIP and *every existing PV silently points
+   at nothing*. This is exactly the failure the sigs provisioner is criticised for.
+   Mitigation: a finalizer on the Service and the server Deployment, the allocated
+   ClusterIP recorded in a PV annotation, and a documented `--recover` path that recreates
+   the Service pinned to the same `spec.clusterIP`.
+3. **Pin a deterministic `fsid` per export**, derived from the PV UID. Ganesha generates
+   file handles from it; if it changes on restart or reschedule, live clients get
+   `ESTALE` and pods must be restarted. Deterministic fsid makes a server restart a pause,
+   not an outage.
+4. **Persist Ganesha's NFSv4 recovery state** on the same hostPath (`.local-rwx/ganesha-recov/`).
+   Without it the grace period cannot reclaim locks after a restart, and clients that held
+   locks lose them.
+5. **`shared` mode uses one export + subdir paths, not one export per PVC.** The NFSv4
+   pseudo-filesystem lets each PV mount `/export/pvc-<uid>` from a single export, so
+   provisioning a PVC is `mkdir` plus a PV object — **no Ganesha reconfiguration, no
+   reload, no restart, nothing to break on the hot path**. The cost is that exports are not
+   isolated from each other; `dedicated` mode exists for when that matters (§ Security).
+6. **The server pod is pinned to the node holding the data** (`nodeAffinity` on the chosen
+   node) and gets a `PodDisruptionBudget` + `system-cluster-critical` priorityClass.
+   Draining that node stops the volume — document it plainly; do not let a drain surprise
+   anyone.
+7. **NetworkPolicy sees node IPs, not pod IPs.** Mount traffic originates in host netns, so
+   a policy on the server pod must allow ingress from the node CIDR. Ship a working example.
+
+### Server modes (StorageClass param `mode`)
+
+- `shared` (default) — one ganesha Deployment per storage node, one export, subdir per PVC. Fewest pods, no reconfiguration on provision.
+- `dedicated` — one ganesha Deployment + Service per PVC. Isolation, independent restart, per-volume tuning.
+- `hostpath` — no NFS, plain node-local PV with node affinity (drop-in local-path replacement for RWO).
+
+### Storage node selection
+
+- Label: `local-rwx.p10node.io/storage=true`. No label anywhere → every node eligible.
+- `nodeName` StorageClass param, or annotation `local-rwx.p10node.io/node` on the PVC, pins explicitly.
+- Otherwise: pick least-used labeled node (by count of volumes + free space reported by the node agent).
+
+### Capacity
+
+- MVP: dir only, request size is advisory (documented honestly, like local-path).
+- Opt-in `backing: loop` — sparse image file sized to the request, `mkfs.ext4`, mounted,
+  exported → real enforcement + resize by growing the file.
+- Opt-in `backing: xfsquota` — XFS project quota on the subdir, no loop overhead.
+- **Both cost privileges**: mounting a loop device or setting a project quota needs
+  `CAP_SYS_ADMIN` on the agent. That is why capacity enforcement is opt-in and off by
+  default — the zero-config path must stay unprivileged.
+
+### Reclaim
+
+`reclaimPolicy: Delete` → `rm -rf` or move to `archived-<ns>-<pvc>-<ts>/` when `archiveOnDelete: true` (default true — deleting data must be deliberate).
+
+### Security & isolation — read before multi-tenant use
+
+**NFS `sec=sys` provides no authentication.** The server trusts whatever UID the client
+sends. Any workload that can reach `ClusterIP:2049` and knows an export path can mount it
+and read or write another namespace's data. This is inherent to NFS without Kerberos, and
+it is equally true of Longhorn RWX and every subdir provisioner — but it must be stated,
+not left for a user to discover.
+
+What we do about it:
+
+- Paths are PV UIDs, so they are not guessable, but that is obscurity, not a control.
+- **NetworkPolicy is the actual boundary.** Ship a default policy allowing 2049 only from
+  node IPs, and document per-namespace restriction.
+- `mode: dedicated` gives one server + one Service per PVC, so a policy can scope access
+  to a single volume. **This is the supported answer for untrusted multi-tenant clusters.**
+- `rootSquash` defaults to **on**, with backing dirs at `0777`, which covers the common
+  case. `rootSquash: "false"` is available and documented as a privilege-escalation vector
+  across tenants — never make it the default.
+- Kerberos (`sec=krb5p`) is **out of scope**. Saying so is better than a half-implementation.
+
+README gets one honest line: *for a trusted cluster this is fine; for hostile
+multi-tenancy, you want a storage system with real authentication.*
+
+## 6. Components
+
+| Name                   | Kind                           | Job                                                                                  |
+|------------------------|--------------------------------|--------------------------------------------------------------------------------------|
+| `local-rwx-controller` | Deployment (1, leader-elected) | watch PVC, provision/delete, manage server pods, create PV                           |
+| `local-rwx-server`     | Deployment per node or per PVC | nfs-ganesha v4.1 (:2049 only), hostPath backing dir, PDB + `system-cluster-critical` |
+| `local-rwx-agent`      | DaemonSet (optional)           | preflight (`mount.nfs`), free-space reporting, dir cleanup                           |
+
+Images: `ghcr.io/p10node/local-rwx-controller`, `ghcr.io/p10node/local-rwx-server` — multi-arch `linux/amd64,linux/arm64`.
+
+## 7. Install paths (all must work day 1)
+
+```bash
+# 1. one manifest
+kubectl apply -f https://github.com/p10node/local-rwx/releases/latest/download/local-rwx.yaml
+
+# 2. helm (OCI, no repo add)
+helm install local-rwx oci://ghcr.io/p10node/charts/local-rwx -n local-rwx --create-namespace
+
+# 3. kustomize
+kustomize build github.com/p10node/local-rwx/deploy/kustomize?ref=v0.1.0 | kubectl apply -f -
+```
+
+Then:
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: shared-data }
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: local-rwx
+  resources: { requests: { storage: 10Gi } }
+```
+
+Zero required config. Defaults: `mode=shared`, path `/var/lib/local-rwx`, `archiveOnDelete=true`.
+
+## 8. Repo layout
+
+```
+cmd/controller/          cmd/agent/
+internal/provisioner/    # PVC -> dir + PV
+internal/nfs/            # ganesha deploy/svc reconcile, export config
+internal/node/           # node pick, free space, affinity
+build/server/            # ganesha Dockerfile + config template
+deploy/manifest/         # generated all-in-one yaml
+deploy/kustomize/{base,overlays}
+charts/local-rwx/        # helm
+test/e2e/                # kind/k3d
+test/bench/              # fio matrix -> docs/benchmarks.md
+docs/                    # README, comparison, troubleshooting, tuning
+.github/workflows/       # ci, release (goreleaser + buildx + helm oci push)
+```
+
+Go, `sigs.k8s.io/sig-storage-lib-external-provisioner/v10` + `controller-runtime`.
+
+## 9. Milestones
+
+**M0 — Spike (1–2d)**: ganesha container exporting hostPath, 2 pods on 2 nodes writing the same file in kind. Prove data path before writing a controller.
+
+**M1 — MVP v0.1.0 (1–2w)**: `mode=shared`, provision/delete + archive, **all seven correctness constraints from §5** (ClusterIP in PV, Service/Deployment finalizers, deterministic fsid, persisted recovery state, single export + subdir, pinned server + PDB, NetworkPolicy example), all-in-one manifest, README with the 3-box comparison, e2e in kind incl. a server-restart test that asserts no `ESTALE`.
+
+**M2 — v0.2.0**: `mode=dedicated`, node selection + affinity, preflight agent, **`mode=hostpath` (RWO node-local, §4)**, Helm chart, kustomize, multi-arch release, metrics (`/metrics`: volumes, bytes, mount errors).
+
+**M3 — v0.3.0**: benchmark published (§3), capacity enforcement (`loop` / `xfsquota`), resize, tuning docs (NFS opts, ganesha cache), compatibility matrix — k3s, RKE2, Talos, kubeadm, EKS-on-metal × kube-proxy/Cilium/Calico — verifying NFS client presence *and* ClusterIP reachability from host netns.
+
+**M4 — v0.4.0**: CSI driver (keeps in-tree path working), snapshot/backup to S3 via restic or kopia.
+
+**M5 — v0.5.0**: async mirror to a second node (periodic rsync/dm), fast manual failover. Explicitly *not* synchronous HA — that's Longhorn's job, and saying so is a feature.
+
+## 10. Risks / decisions
+
+- **NFS client missing on nodes** → mounts hang with an opaque error. Mitigation: preflight agent + Event + big README section. Highest support-load risk.
+- **Single point of failure per volume** — by design. Say it loudly on the README; do not let anyone deploy it thinking it is HA.
+- **Service deletion breaks every PV pointing at its ClusterIP** — finalizers + documented
+  recovery (§5.2). The single most likely way a user loses access to their data.
+- **`restricted` Pod Security namespaces reject the server** (needs 2 capabilities). Ship the
+  `baseline` label in our namespace; document it as the first troubleshooting entry.
+- **NFS without Kerberos has no authentication** — a trusted-cluster tool by construction.
+  Never let the README imply tenant isolation it does not have.
+- **Ganesha image size / stability** — pin a version, run a soak test in CI. Fallback: `nfsd` in a privileged pod behind a build flag.
+- **Node drain = volume outage** for every consumer of that node's server. Inherent to
+  "data on 1 node"; document, and make M5's mirror + manual failover the answer.
+- **In-tree NFS plugin deprecation** — no removal announced, but M4 CSI is the hedge.
+- **Same-node traffic still crosses the network stack** — no hostPath shortcut exists once a PV is NFS. Measure it (§3) and publish the number rather than implying hostPath speed.
+- **Thin differentiation** — a competent team could fold `shared` mode into the sigs ganesha
+  provisioner. Defence is polish + maintenance speed + docs, so treat release cadence and
+  issue response as features, not chores.
+- **Name**: dir is `local-rwx`, the mockup says `@p10node/local-pwx`. Pick one before the first tag — renaming a StorageClass and an image path after release is expensive.
+
+## 11. Docs (ship with v0.1.0)
+
+- README: 3-box diagram, 60-second quickstart, honest "when NOT to use this".
+- `docs/comparison.md` — the §2 prior-art table, kept honest and up to date. Link Longhorn/Ceph/Mayastor for the replication case instead of hand-waving.
+- `docs/troubleshooting.md` — mount hangs (missing client), `ESTALE`, PSA rejection,
+  ClusterIP unreachable from host, node drain behaviour.
+- `docs/security.md` — the `sec=sys` reality, NetworkPolicy examples, when to use `dedicated`.
+- `docs/benchmarks.md` — §3 numbers once measured, with the reproduction script.
