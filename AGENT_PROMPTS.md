@@ -40,7 +40,10 @@ not a style issue:
 6. The server pod is pinned to the node holding the data, with a PDB and
    priorityClassName: system-cluster-critical.
 7. The server needs CAP_DAC_READ_SEARCH + CAP_SYS_RESOURCE. Never `privileged: true`.
-   Our namespace ships the Pod Security `baseline` label.
+   M0 proved that Pod Security `baseline` rejects both these capability additions and the
+   required hostPath. Ship a dedicated namespace with PSS `privileged` enforcement (or an
+   equivalent PSA exemption), while keeping the container explicitly non-privileged,
+   `allowPrivilegeEscalation: false`, and RuntimeDefault seccomp.
 
 HOUSE RULES:
 - Zero-config must keep working: `kubectl apply` one file, then a RWX PVC binds, with no
@@ -113,8 +116,9 @@ BUILD:
 - internal/node/ — node selection: `local-rwx.p10node.io/storage=true` label, else any
   schedulable node; explicit override via StorageClass `nodeName` param or the PVC
   annotation `local-rwx.p10node.io/node`.
-- deploy/manifest/local-rwx.yaml — namespace (Pod Security baseline), RBAC, controller,
-  StorageClass, NetworkPolicy example. Generated, with the generator committed.
+- deploy/manifest/local-rwx.yaml — dedicated server namespace (PSS privileged enforcement,
+  but explicitly non-privileged server containers), RBAC, controller, StorageClass,
+  NetworkPolicy example. Generated, with the generator committed.
 
 BEHAVIOUR:
 - StorageClass params: mode=shared (only mode this milestone), path=/var/lib/local-rwx,

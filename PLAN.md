@@ -209,11 +209,15 @@ Pod B (node2) ─┴─> mount.nfs -> Service -> ganesha pod -> hostPath -> loca
 ```
 
 - **NFS-Ganesha (userspace)**, not kernel `nfsd` → no host kernel modules, many servers per
-  cluster, and it can run in a normal pod. Not privileged, but it does need
+  cluster, and it can run in a non-privileged pod. It needs a `hostPath` plus
   `CAP_DAC_READ_SEARCH` (serve files owned by many UIDs) and `CAP_SYS_RESOURCE` (raise
-  `nofile`) → the server namespace must be Pod Security **`baseline`**, not `restricted`.
-  Ship that label in our own namespace and document it; a `restricted` namespace will
-  reject the pod with a confusing error.
+  `nofile`). Kubernetes Pod Security **`baseline` rejects both the hostPath and those
+  capability additions** (reproduced by the M0 spike), so server pods require a dedicated
+  namespace labeled `pod-security.kubernetes.io/enforce=privileged` or an equivalent PSA
+  exemption. This is an admission-policy level, not `privileged: true`: the container still
+  ships with `privileged: false`, `allowPrivilegeEscalation: false`, RuntimeDefault seccomp,
+  and only the required capability additions. Ship the dedicated namespace and document
+  the distinction plainly.
 - **NFSv4.1 only.** No v3 → only **one port, 2049/TCP**. No rpcbind, no statd, no mountd,
   no NLM; locking is in-protocol. (The sigs provisioner exposes *12* ports for v3 compat —
   dropping v3 is a real simplicity win and makes the Service and any firewall trivial.)
@@ -382,8 +386,10 @@ Go, `sigs.k8s.io/sig-storage-lib-external-provisioner/v10` + `controller-runtime
 - **Single point of failure per volume** — by design. Say it loudly on the README; do not let anyone deploy it thinking it is HA.
 - **Service deletion breaks every PV pointing at its ClusterIP** — finalizers + documented
   recovery (§5.2). The single most likely way a user loses access to their data.
-- **`restricted` Pod Security namespaces reject the server** (needs 2 capabilities). Ship the
-  `baseline` label in our namespace; document it as the first troubleshooting entry.
+- **Pod Security `baseline` and `restricted` reject the server** because both disallow its
+  `hostPath`, and neither permits the two required capability additions. Ship a dedicated
+  namespace with PSS `privileged` enforcement while keeping the server container explicitly
+  non-privileged and narrowly constrained; document this as the first troubleshooting entry.
 - **NFS without Kerberos has no authentication** — a trusted-cluster tool by construction.
   Never let the README imply tenant isolation it does not have.
 - **Ganesha image size / stability** — pin a version, run a soak test in CI. Fallback: `nfsd` in a privileged pod behind a build flag.
