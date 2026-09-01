@@ -2,6 +2,10 @@ package nfs
 
 import (
 	"context"
+	"errors"
+	"strings"
+	"testing"
+
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
@@ -10,8 +14,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
-	"strings"
-	"testing"
 )
 
 func TestEnsureServerCreatesLoadBearingPinnedResources(t *testing.T) {
@@ -158,6 +160,22 @@ func TestEnsureDoesNotCompletePartialOrphanEndpoint(t *testing.T) {
 	assertNoMutatingActions(t, client)
 }
 
+func TestEnsureDoesNotAdoptEndpointAppearingAfterPreflight(t *testing.T) {
+	client := fakeWithServiceIPs()
+	client.PrependReactor("create", "services", func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("Service appeared concurrently")
+	})
+	ensurer := NewEnsurer(client, "local-rwx-server", "server:test")
+	if _, err := ensurer.Ensure(context.Background(), "worker-a", "/data", true); err == nil || !strings.Contains(err.Error(), "--recover") {
+		t.Fatalf("Ensure() error=%v, want actionable --recover error", err)
+	}
+	for _, action := range client.Actions() {
+		if action.GetVerb() == "create" && action.GetResource().Resource != "services" {
+			t.Fatalf("Ensure created peer %s after concurrent Service appearance", action.GetResource().Resource)
+		}
+	}
+}
+
 func assertNoMutatingActions(t *testing.T, client *fake.Clientset) {
 	t.Helper()
 	for _, action := range client.Actions() {
@@ -200,6 +218,7 @@ func TestValidateRejectsRemovedEndpointFinalizers(t *testing.T) {
 }
 
 func TestValidateRejectsPodTemplateCoordinateDrift(t *testing.T) {
+	privileged := true
 	tests := map[string]func(*appsv1.Deployment){
 		"node affinity": func(dep *appsv1.Deployment) {
 			dep.Spec.Template.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms[0].MatchFields[0].Values[0] = "worker-b"
@@ -222,6 +241,13 @@ func TestValidateRejectsPodTemplateCoordinateDrift(t *testing.T) {
 		},
 		"capability drop all": func(dep *appsv1.Deployment) {
 			dep.Spec.Template.Spec.Containers[0].SecurityContext.Capabilities.Drop = []corev1.Capability{"ALL"}
+		},
+		"privileged sidecar": func(dep *appsv1.Deployment) {
+			dep.Spec.Template.Spec.Containers = append(dep.Spec.Template.Spec.Containers, corev1.Container{Name: "sidecar", Image: "sidecar:test", SecurityContext: &corev1.SecurityContext{Privileged: &privileged}})
+		},
+		"server command": func(dep *appsv1.Deployment) {
+			dep.Spec.Template.Spec.Containers[0].Command = []string{"sleep"}
+			dep.Spec.Template.Spec.Containers[0].Args = []string{"3600"}
 		},
 	}
 	for name, drift := range tests {
@@ -303,6 +329,22 @@ func TestValidateRejectsUnmatchedEndpointSelectors(t *testing.T) {
 			t.Fatal("Validate accepted PDB selector that matches no server pod")
 		}
 	})
+}
+
+func TestValidateRejectsServiceExposureDrift(t *testing.T) {
+	client, ensurer, ip := establishedEndpoint(t)
+	svc, err := client.CoreV1().Services("local-rwx-server").Get(context.Background(), ServerName("worker-a"), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.Spec.Type = corev1.ServiceTypeNodePort
+	svc.Spec.Ports[0].NodePort = 32049
+	if _, err := client.CoreV1().Services("local-rwx-server").Update(context.Background(), svc, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensurer.Validate(context.Background(), "worker-a", "/data", true, ip); err == nil {
+		t.Fatal("Validate accepted NodePort drift that broadens NFS exposure")
+	}
 }
 
 func establishedEndpoint(t *testing.T) (*fake.Clientset, *Ensurer, string) {

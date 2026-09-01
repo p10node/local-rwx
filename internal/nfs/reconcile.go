@@ -133,10 +133,23 @@ func (e *Ensurer) ensure(ctx context.Context, nodeName, hostPath string, rootSqu
 	name := ServerName(nodeName)
 	labels := serverLabels(name)
 	annotations := map[string]string{AnnotationNode: nodeName, AnnotationPath: hostPath, AnnotationSquash: fmt.Sprint(rootSquash)}
+	if !reconcileExisting {
+		svc, err := e.client.CoreV1().Services(e.namespace).Create(ctx, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: e.namespace, Labels: labels, Annotations: annotations, Finalizers: []string{ResourceFinalizer}}, Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeClusterIP, SessionAffinity: corev1.ServiceAffinityNone, Selector: labels, Ports: []corev1.ServicePort{{Name: "nfs", Protocol: corev1.ProtocolTCP, Port: 2049, TargetPort: intstr.FromInt32(2049)}}}}, metav1.CreateOptions{})
+		if err != nil {
+			return "", fmt.Errorf("create new NFS Service %s failed, possibly because endpoint state appeared concurrently; run --recover before retrying: %w", name, err)
+		}
+		if err := e.ensureDeployment(ctx, name, labels, annotations, nodeName, hostPath, rootSquash, false); err != nil {
+			return "", err
+		}
+		if err := e.ensurePDB(ctx, name, labels, false); err != nil {
+			return "", err
+		}
+		return svc.Spec.ClusterIP, nil
+	}
 
 	svc, err := e.client.CoreV1().Services(e.namespace).Get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		svc, err = e.client.CoreV1().Services(e.namespace).Create(ctx, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: e.namespace, Labels: labels, Annotations: annotations, Finalizers: []string{ResourceFinalizer}}, Spec: corev1.ServiceSpec{ClusterIP: requestedClusterIP, Selector: labels, Ports: []corev1.ServicePort{{Name: "nfs", Protocol: corev1.ProtocolTCP, Port: 2049, TargetPort: intstr.FromInt32(2049)}}}}, metav1.CreateOptions{})
+		svc, err = e.client.CoreV1().Services(e.namespace).Create(ctx, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: e.namespace, Labels: labels, Annotations: annotations, Finalizers: []string{ResourceFinalizer}}, Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeClusterIP, ClusterIP: requestedClusterIP, SessionAffinity: corev1.ServiceAffinityNone, Selector: labels, Ports: []corev1.ServicePort{{Name: "nfs", Protocol: corev1.ProtocolTCP, Port: 2049, TargetPort: intstr.FromInt32(2049)}}}}, metav1.CreateOptions{})
 	}
 	if err != nil {
 		return "", fmt.Errorf("ensure load-bearing NFS Service: %w", err)
@@ -164,9 +177,16 @@ func (e *Ensurer) ensure(ctx context.Context, nodeName, hostPath string, rootSqu
 
 func (e *Ensurer) ensureDeployment(ctx context.Context, name string, labels, annotations map[string]string, nodeName, hostPath string, rootSquash bool, reconcileExisting bool) error {
 	replicas := int32(1)
-	privileged, escalation := false, false
+	privileged, escalation, automountToken := false, false, false
 	typeDir := corev1.HostPathDirectoryOrCreate
-	dep := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: e.namespace, Labels: labels, Annotations: annotations, Finalizers: []string{ResourceFinalizer}}, Spec: appsv1.DeploymentSpec{Replicas: &replicas, Selector: &metav1.LabelSelector{MatchLabels: labels}, Strategy: appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType}, Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels, Annotations: annotations}, Spec: corev1.PodSpec{PriorityClassName: "system-cluster-critical", Affinity: &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchFields: []corev1.NodeSelectorRequirement{{Key: "metadata.name", Operator: corev1.NodeSelectorOpIn, Values: []string{nodeName}}}}}}}}, Containers: []corev1.Container{{Name: "server", Image: e.image, ImagePullPolicy: corev1.PullIfNotPresent, Env: []corev1.EnvVar{{Name: "LOCAL_RWX_ROOT_SQUASH", Value: fmt.Sprint(rootSquash)}}, Ports: []corev1.ContainerPort{{Name: "nfs", ContainerPort: 2049, Protocol: corev1.ProtocolTCP}}, SecurityContext: &corev1.SecurityContext{Privileged: &privileged, AllowPrivilegeEscalation: &escalation, Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"DAC_READ_SEARCH", "SYS_RESOURCE"}}, SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}}, VolumeMounts: []corev1.VolumeMount{{Name: "data", MountPath: "/export"}}}}, Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: hostPath, Type: &typeDir}}}}}}}}
+	dep := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: e.namespace, Labels: labels, Annotations: annotations, Finalizers: []string{ResourceFinalizer}}, Spec: appsv1.DeploymentSpec{Replicas: &replicas, Selector: &metav1.LabelSelector{MatchLabels: labels}, Strategy: appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType}, Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels, Annotations: annotations}, Spec: corev1.PodSpec{PriorityClassName: "system-cluster-critical", RestartPolicy: corev1.RestartPolicyAlways, AutomountServiceAccountToken: &automountToken, Affinity: &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchFields: []corev1.NodeSelectorRequirement{{Key: "metadata.name", Operator: corev1.NodeSelectorOpIn, Values: []string{nodeName}}}}}}}}, Containers: []corev1.Container{{Name: "server", Image: e.image, ImagePullPolicy: corev1.PullIfNotPresent, Env: []corev1.EnvVar{{Name: "LOCAL_RWX_ROOT_SQUASH", Value: fmt.Sprint(rootSquash)}}, Ports: []corev1.ContainerPort{{Name: "nfs", ContainerPort: 2049, Protocol: corev1.ProtocolTCP}}, SecurityContext: &corev1.SecurityContext{Privileged: &privileged, AllowPrivilegeEscalation: &escalation, Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"DAC_READ_SEARCH", "SYS_RESOURCE"}}, SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}}, VolumeMounts: []corev1.VolumeMount{{Name: "data", MountPath: "/export"}}}}, Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: hostPath, Type: &typeDir}}}}}}}}
+	if !reconcileExisting {
+		_, err := e.client.AppsV1().Deployments(e.namespace).Create(ctx, dep, metav1.CreateOptions{})
+		if err != nil {
+			return fmt.Errorf("create new NFS Deployment %s failed, possibly because endpoint state appeared concurrently; run --recover before retrying: %w", name, err)
+		}
+		return nil
+	}
 	existing, err := e.client.AppsV1().Deployments(e.namespace).Get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		_, err = e.client.AppsV1().Deployments(e.namespace).Create(ctx, dep, metav1.CreateOptions{})
@@ -177,9 +197,6 @@ func (e *Ensurer) ensureDeployment(ctx context.Context, name string, labels, ann
 	}
 	if existing.DeletionTimestamp != nil {
 		return fmt.Errorf("NFS server Deployment %s is marked for deletion; restore it or remove its finalizer only after all referencing PVs are gone", name)
-	}
-	if !reconcileExisting {
-		return validateDeployment(existing, nodeName, hostPath, rootSquash)
 	}
 	dep.ResourceVersion = existing.ResourceVersion
 	_, err = e.client.AppsV1().Deployments(e.namespace).Update(ctx, dep, metav1.UpdateOptions{})
@@ -202,8 +219,14 @@ func validateService(svc *corev1.Service, nodeName, hostPath string, rootSquash 
 	if requestedClusterIP != "" && svc.Spec.ClusterIP != requestedClusterIP {
 		return fmt.Errorf("NFS Service %s uses ClusterIP %s, not the recorded immutable address %s; do not change existing PVs", svc.Name, svc.Spec.ClusterIP, requestedClusterIP)
 	}
+	if svc.Spec.Type != corev1.ServiceTypeClusterIP || svc.Spec.ExternalName != "" || len(svc.Spec.ExternalIPs) != 0 || svc.Spec.LoadBalancerIP != "" || len(svc.Spec.LoadBalancerSourceRanges) != 0 || svc.Spec.HealthCheckNodePort != 0 || svc.Spec.PublishNotReadyAddresses || (svc.Spec.SessionAffinity != "" && svc.Spec.SessionAffinity != corev1.ServiceAffinityNone) || (svc.Spec.InternalTrafficPolicy != nil && *svc.Spec.InternalTrafficPolicy != corev1.ServiceInternalTrafficPolicyCluster) {
+		return fmt.Errorf("NFS Service %s exposure drifted beyond ClusterIP-only; run --recover before provisioning", svc.Name)
+	}
 	if len(svc.Spec.Ports) != 1 || svc.Spec.Ports[0].Protocol != corev1.ProtocolTCP || svc.Spec.Ports[0].Port != 2049 || svc.Spec.Ports[0].TargetPort != intstr.FromInt32(2049) {
 		return fmt.Errorf("NFS Service %s no longer exposes only TCP 2049; run --recover after restoring safe endpoint settings", svc.Name)
+	}
+	if svc.Spec.Ports[0].NodePort != 0 {
+		return fmt.Errorf("NFS Service %s unexpectedly exposes NFS through NodePort; run --recover before provisioning", svc.Name)
 	}
 	if !sameStringMap(svc.Spec.Selector, serverLabels(svc.Name)) {
 		return fmt.Errorf("NFS Service %s selector no longer targets its pinned server; run --recover before provisioning", svc.Name)
@@ -223,17 +246,20 @@ func validateDeployment(dep *appsv1.Deployment, nodeName, hostPath string, rootS
 		return fmt.Errorf("NFS server Deployment %s does not match immutable shared settings; run --recover only after restoring consistent metadata", name)
 	}
 	pod := dep.Spec.Template.Spec
+	if len(pod.Containers) != 1 || len(pod.InitContainers) != 0 || len(pod.EphemeralContainers) != 0 || pod.HostNetwork || pod.HostPID || pod.HostIPC || pod.NodeName != "" || pod.RestartPolicy != corev1.RestartPolicyAlways || pod.AutomountServiceAccountToken == nil || *pod.AutomountServiceAccountToken {
+		return fmt.Errorf("NFS server Deployment %s executable pod shape drifted; run --recover before provisioning", name)
+	}
 	if !isPinnedToNode(pod.Affinity, nodeName) {
 		return fmt.Errorf("NFS server Deployment %s is not pinned exclusively to recorded node %s; run --recover before provisioning", name, nodeName)
 	}
 	if pod.PriorityClassName != "system-cluster-critical" {
 		return fmt.Errorf("NFS server Deployment %s lost required system-cluster-critical priority; run --recover before provisioning", name)
 	}
-	if !hasBackingVolume(pod.Volumes, hostPath) {
+	if len(pod.Volumes) != 1 || !hasBackingVolume(pod.Volumes, hostPath) {
 		return fmt.Errorf("NFS server Deployment %s does not mount recorded hostPath %s; run --recover before provisioning", name, hostPath)
 	}
 	container, found := namedContainer(pod.Containers, "server")
-	if !found || !hasExportMount(container.VolumeMounts) || !hasEnvValue(container.Env, "LOCAL_RWX_ROOT_SQUASH", fmt.Sprint(rootSquash)) {
+	if !found || len(container.Command) != 0 || len(container.Args) != 0 || len(container.Env) != 1 || len(container.Ports) != 1 || container.Ports[0].Name != "nfs" || container.Ports[0].Protocol != corev1.ProtocolTCP || container.Ports[0].ContainerPort != 2049 || container.Ports[0].HostPort != 0 || container.Ports[0].HostIP != "" || !hasExportMount(container.VolumeMounts) || !hasEnvValue(container.Env, "LOCAL_RWX_ROOT_SQUASH", fmt.Sprint(rootSquash)) {
 		return fmt.Errorf("NFS server Deployment %s pod template no longer matches immutable export/root-squash settings; run --recover before provisioning", name)
 	}
 	if !safeServerSecurityContext(container.SecurityContext) {
@@ -302,6 +328,9 @@ func namedContainer(containers []corev1.Container, name string) (corev1.Containe
 }
 
 func hasExportMount(mounts []corev1.VolumeMount) bool {
+	if len(mounts) != 1 {
+		return false
+	}
 	for _, mount := range mounts {
 		if mount.Name == "data" && mount.MountPath == "/export" && !mount.ReadOnly {
 			return true
@@ -330,6 +359,13 @@ func safeServerSecurityContext(security *corev1.SecurityContext) bool {
 func (e *Ensurer) ensurePDB(ctx context.Context, name string, labels map[string]string, reconcileExisting bool) error {
 	one := intstr.FromInt32(1)
 	pdb := &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: e.namespace, Labels: labels}, Spec: policyv1.PodDisruptionBudgetSpec{MinAvailable: &one, Selector: &metav1.LabelSelector{MatchLabels: labels}}}
+	if !reconcileExisting {
+		_, err := e.client.PolicyV1().PodDisruptionBudgets(e.namespace).Create(ctx, pdb, metav1.CreateOptions{})
+		if err != nil {
+			return fmt.Errorf("create new NFS PodDisruptionBudget %s failed, possibly because endpoint state appeared concurrently; run --recover before retrying: %w", name, err)
+		}
+		return nil
+	}
 	existing, err := e.client.PolicyV1().PodDisruptionBudgets(e.namespace).Get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		_, err = e.client.PolicyV1().PodDisruptionBudgets(e.namespace).Create(ctx, pdb, metav1.CreateOptions{})
@@ -338,9 +374,7 @@ func (e *Ensurer) ensurePDB(ctx context.Context, name string, labels map[string]
 	if err != nil {
 		return fmt.Errorf("get NFS server PodDisruptionBudget: %w", err)
 	}
-	if !reconcileExisting {
-		return validatePDB(existing, name)
-	}
+
 	pdb.ResourceVersion = existing.ResourceVersion
 	_, err = e.client.PolicyV1().PodDisruptionBudgets(e.namespace).Update(ctx, pdb, metav1.UpdateOptions{})
 	return wrap("reconcile NFS server PodDisruptionBudget", err)
