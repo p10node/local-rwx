@@ -15,7 +15,7 @@ no replication             no replication                 survives node loss
 lowest overhead            one NFS network hop            engine + replica fan-out
 ```
 
-Use local-rwx when several pods need the same files and node-loss recovery can come from a backup or the source of truth. Use Longhorn, Ceph, or Mayastor when the storage layer must survive loss of the data node. Use local-path for a single pod or for databases that replicate themselves; the v0.1.0 shared mode is not a database replication strategy.
+Use local-rwx when several pods need the same files and node-loss recovery can come from a backup or the source of truth. Use Longhorn, Ceph, or Mayastor when the storage layer must survive loss of the data node. Use `local-rwx-hostpath` for a single pod or for databases that replicate themselves; an NFS-backed class is not a database replication strategy.
 
 ## Quickstart
 
@@ -38,7 +38,7 @@ YAML
 kubectl wait pvc/shared --for=jsonpath='{.status.phase}'=Bound --timeout=120s
 ```
 
-The default StorageClass uses shared mode, `/var/lib/local-rwx`, `archiveOnDelete=true`, and `rootSquash=true`. Capacity is advisory in this release.
+The default StorageClass uses shared mode, `/var/lib/local-rwx`, `archiveOnDelete=true`, `rootSquash=true`, and hard NFSv4.1 mounts. Capacity is advisory in this release. `local-rwx-hostpath` is a separate RWO class with `WaitForFirstConsumer` scheduling.
 
 For local validation:
 
@@ -56,8 +56,9 @@ make e2e
 - NFS `sec=sys` is suitable for a trusted cluster, not hostile multi-tenancy.
 - Draining or losing the selected data node makes every volume on it unavailable. There is no automatic failover or replication.
 - Deleting a PVC archives its data by default. Set StorageClass parameter `archiveOnDelete: "false"` only when permanent removal is intended.
+- Mount options are copied into each PV at provision time. Changing a StorageClass does not update existing volumes.
 
-See `docs/troubleshooting.md`, `docs/security.md`, and `docs/comparison.md` before production use.
+See `docs/modes.md`, `docs/runbook.md`, `docs/migration.md`, `docs/troubleshooting.md`, `docs/security.md`, `docs/support.md`, `docs/risks.md`, and `docs/comparison.md` before production use.
 
 ## Recovering an accidentally removed Service
 
