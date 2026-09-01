@@ -45,7 +45,44 @@ func ServerName(nodeName string) string {
 }
 
 func (e *Ensurer) Ensure(ctx context.Context, nodeName, hostPath string, rootSquash bool) (string, error) {
-	return e.ensure(ctx, nodeName, hostPath, rootSquash, "")
+	return e.ensure(ctx, nodeName, hostPath, rootSquash, "", false)
+}
+
+// Validate checks an existing shared endpoint without mutating any
+// load-bearing resource. PVC provisioning uses this after a PV has made the
+// endpoint coordinates immutable.
+func (e *Ensurer) Validate(ctx context.Context, nodeName, hostPath string, rootSquash bool, clusterIP string) error {
+	if net.ParseIP(clusterIP) == nil {
+		return fmt.Errorf("recorded Service ClusterIP %q is invalid; repair PV metadata before provisioning", clusterIP)
+	}
+	name := ServerName(nodeName)
+	svc, err := e.client.CoreV1().Services(e.namespace).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return fmt.Errorf("NFS Service %s is missing while existing PVs still reference ClusterIP %s; run the controller once with --recover before provisioning another PVC", name, clusterIP)
+	}
+	if err != nil {
+		return fmt.Errorf("get load-bearing NFS Service %s: %w", name, err)
+	}
+	if err := validateService(svc, nodeName, hostPath, rootSquash, clusterIP); err != nil {
+		return err
+	}
+	dep, err := e.client.AppsV1().Deployments(e.namespace).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return fmt.Errorf("NFS server Deployment %s is missing; run the controller once with --recover before provisioning another PVC", name)
+	}
+	if err != nil {
+		return fmt.Errorf("get NFS server Deployment %s: %w", name, err)
+	}
+	if dep.DeletionTimestamp != nil {
+		return fmt.Errorf("NFS server Deployment %s is marked for deletion; restore it before provisioning", name)
+	}
+	if dep.Annotations[AnnotationNode] != nodeName || dep.Annotations[AnnotationPath] != hostPath || dep.Annotations[AnnotationSquash] != fmt.Sprint(rootSquash) {
+		return fmt.Errorf("NFS server Deployment %s does not match immutable shared settings; run --recover only after restoring consistent metadata", name)
+	}
+	if _, err := e.client.PolicyV1().PodDisruptionBudgets(e.namespace).Get(ctx, name, metav1.GetOptions{}); err != nil {
+		return fmt.Errorf("get NFS server PodDisruptionBudget %s; run --recover before provisioning: %w", name, err)
+	}
+	return nil
 }
 
 // Recover recreates a missing load-bearing Service with the ClusterIP recorded
@@ -54,10 +91,10 @@ func (e *Ensurer) Recover(ctx context.Context, nodeName, hostPath string, rootSq
 	if net.ParseIP(clusterIP) == nil {
 		return "", fmt.Errorf("recorded Service ClusterIP %q is invalid; restore a valid %s PV annotation before recovery", clusterIP, "local-rwx.p10node.io/service-cluster-ip")
 	}
-	return e.ensure(ctx, nodeName, hostPath, rootSquash, clusterIP)
+	return e.ensure(ctx, nodeName, hostPath, rootSquash, clusterIP, true)
 }
 
-func (e *Ensurer) ensure(ctx context.Context, nodeName, hostPath string, rootSquash bool, requestedClusterIP string) (string, error) {
+func (e *Ensurer) ensure(ctx context.Context, nodeName, hostPath string, rootSquash bool, requestedClusterIP string, reconcileExisting bool) (string, error) {
 	name := ServerName(nodeName)
 	labels := map[string]string{"app.kubernetes.io/name": "local-rwx-server", "local-rwx.p10node.io/server": name}
 	annotations := map[string]string{AnnotationNode: nodeName, AnnotationPath: hostPath, AnnotationSquash: fmt.Sprint(rootSquash)}
@@ -69,11 +106,8 @@ func (e *Ensurer) ensure(ctx context.Context, nodeName, hostPath string, rootSqu
 	if err != nil {
 		return "", fmt.Errorf("ensure load-bearing NFS Service: %w", err)
 	}
-	if svc.DeletionTimestamp != nil {
-		return "", fmt.Errorf("NFS Service %s is marked for deletion; restore it before provisioning or remove its finalizer only after all referencing PVs are gone", name)
-	}
-	if svc.Annotations[AnnotationPath] != hostPath || svc.Annotations[AnnotationNode] != nodeName || svc.Annotations[AnnotationSquash] != fmt.Sprint(rootSquash) {
-		return "", fmt.Errorf("NFS server %s already uses different immutable shared settings; use the same path and rootSquash settings for every shared StorageClass on node %s", name, nodeName)
+	if err := validateService(svc, nodeName, hostPath, rootSquash, requestedClusterIP); err != nil {
+		return "", err
 	}
 	if !hasString(svc.Finalizers, ResourceFinalizer) {
 		svc.Finalizers = append(svc.Finalizers, ResourceFinalizer)
@@ -81,14 +115,7 @@ func (e *Ensurer) ensure(ctx context.Context, nodeName, hostPath string, rootSqu
 			return "", fmt.Errorf("protect load-bearing NFS Service: %w", err)
 		}
 	}
-	if svc.Spec.ClusterIP == "" || svc.Spec.ClusterIP == corev1.ClusterIPNone {
-		return "", fmt.Errorf("NFS Service %s has no allocated ClusterIP; wait for Kubernetes service allocation and retry", name)
-	}
-	if requestedClusterIP != "" && svc.Spec.ClusterIP != requestedClusterIP {
-		return "", fmt.Errorf("NFS Service %s uses ClusterIP %s, not the recorded immutable address %s; do not change existing PVs", name, svc.Spec.ClusterIP, requestedClusterIP)
-	}
-
-	if err := e.ensureDeployment(ctx, name, labels, annotations, nodeName, hostPath, rootSquash); err != nil {
+	if err := e.ensureDeployment(ctx, name, labels, annotations, nodeName, hostPath, rootSquash, reconcileExisting); err != nil {
 		return "", err
 	}
 	if err := e.ensurePDB(ctx, name, labels); err != nil {
@@ -97,7 +124,7 @@ func (e *Ensurer) ensure(ctx context.Context, nodeName, hostPath string, rootSqu
 	return svc.Spec.ClusterIP, nil
 }
 
-func (e *Ensurer) ensureDeployment(ctx context.Context, name string, labels, annotations map[string]string, nodeName, hostPath string, rootSquash bool) error {
+func (e *Ensurer) ensureDeployment(ctx context.Context, name string, labels, annotations map[string]string, nodeName, hostPath string, rootSquash bool, reconcileExisting bool) error {
 	replicas := int32(1)
 	privileged, escalation := false, false
 	typeDir := corev1.HostPathDirectoryOrCreate
@@ -113,9 +140,28 @@ func (e *Ensurer) ensureDeployment(ctx context.Context, name string, labels, ann
 	if existing.DeletionTimestamp != nil {
 		return fmt.Errorf("NFS server Deployment %s is marked for deletion; restore it or remove its finalizer only after all referencing PVs are gone", name)
 	}
+	if !reconcileExisting {
+		return nil
+	}
 	dep.ResourceVersion = existing.ResourceVersion
 	_, err = e.client.AppsV1().Deployments(e.namespace).Update(ctx, dep, metav1.UpdateOptions{})
 	return wrap("reconcile pinned NFS server Deployment", err)
+}
+
+func validateService(svc *corev1.Service, nodeName, hostPath string, rootSquash bool, requestedClusterIP string) error {
+	if svc.DeletionTimestamp != nil {
+		return fmt.Errorf("NFS Service %s is marked for deletion; restore it before provisioning or remove its finalizer only after all referencing PVs are gone", svc.Name)
+	}
+	if svc.Annotations[AnnotationPath] != hostPath || svc.Annotations[AnnotationNode] != nodeName || svc.Annotations[AnnotationSquash] != fmt.Sprint(rootSquash) {
+		return fmt.Errorf("NFS server %s already uses different immutable shared settings; use the same path and rootSquash settings for every shared StorageClass on node %s", svc.Name, nodeName)
+	}
+	if svc.Spec.ClusterIP == "" || svc.Spec.ClusterIP == corev1.ClusterIPNone {
+		return fmt.Errorf("NFS Service %s has no allocated ClusterIP; wait for Kubernetes service allocation and retry", svc.Name)
+	}
+	if requestedClusterIP != "" && svc.Spec.ClusterIP != requestedClusterIP {
+		return fmt.Errorf("NFS Service %s uses ClusterIP %s, not the recorded immutable address %s; do not change existing PVs", svc.Name, svc.Spec.ClusterIP, requestedClusterIP)
+	}
+	return nil
 }
 
 func (e *Ensurer) ensurePDB(ctx context.Context, name string, labels map[string]string) error {

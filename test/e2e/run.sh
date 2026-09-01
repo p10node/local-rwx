@@ -29,10 +29,10 @@ raise SystemExit(completed.returncode)
 PY
 }
 
-cleanup() {
+cleanup() (
   set +e
   if kind get clusters 2>/dev/null | grep -Fxq "$cluster"; then
-    kubectl --context "$context" -n "$test_ns" delete pod --all --ignore-not-found --wait=false >/dev/null 2>&1
+    with_timeout 120 kubectl --context "$context" -n "$test_ns" delete pod --all --ignore-not-found --wait=true >/dev/null 2>&1
     kubectl --context "$context" -n "$server_ns" get service -o name 2>/dev/null | while read -r resource; do
       kubectl --context "$context" -n "$server_ns" patch "$resource" --type=merge -p='{"metadata":{"finalizers":[]}}' >/dev/null 2>&1
     done
@@ -41,7 +41,7 @@ cleanup() {
     done
     kind delete cluster --name "$cluster"
   fi
-}
+)
 trap cleanup EXIT
 
 pass() { printf 'PASS: %s\n' "$*"; }
@@ -148,6 +148,7 @@ kubectl --context "$context" wait nodes --all --for=condition=Ready --timeout=12
 printf '\n== zero-config install ==\n'
 kubectl --context "$context" apply -f "$root/deploy/manifest/local-rwx.yaml"
 kubectl --context "$context" -n "$controller_ns" rollout status deployment/local-rwx-controller --timeout=180s
+[ "$(kubectl --context "$context" -n "$controller_ns" get deployment local-rwx-controller -o jsonpath='{.spec.strategy.type}')" = "Recreate" ] || fail "controller rollout strategy can deadlock leader-gated readiness"
 kubectl --context "$context" create namespace "$test_ns"
 pass "one generated manifest installs the controller and default StorageClass"
 
@@ -267,6 +268,11 @@ pass "Service finalizer blocks deletion while a PV still references its immutabl
 printf '\n== immutable ClusterIP recovery ==\n'
 kubectl --context "$context" -n "$server_ns" patch service "$protected_service" --type=merge -p='{"metadata":{"finalizers":[]}}'
 with_timeout 60 kubectl --context "$context" -n "$server_ns" wait --for=delete service/"$protected_service" --timeout=55s
+apply_claim_on_node blocked local-rwx "$restart_node"
+sleep 10
+[ "$(kubectl --context "$context" -n "$test_ns" get pvc blocked -o jsonpath='{.status.phase}')" != "Bound" ] || fail "ordinary provisioning replaced a missing immutable Service with a new ClusterIP"
+kubectl --context "$context" -n "$test_ns" get events --field-selector involvedObject.name=blocked -o json | python3 -c 'import json,sys; events=json.load(sys.stdin)["items"]; assert any("--recover" in e.get("message", "") for e in events), events' || fail "missing Service failure did not emit an actionable --recover PVC Event"
+pass "ordinary provisioning refuses to replace a missing immutable endpoint"
 kubectl --context "$context" -n "$controller_ns" patch deployment local-rwx-controller --type=json -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--recover"}]'
 kubectl --context "$context" -n "$controller_ns" rollout status deployment/local-rwx-controller --timeout=180s
 recovery_deadline=$((SECONDS + 120))
@@ -276,6 +282,7 @@ until recovered_ip=$(kubectl --context "$context" -n "$server_ns" get service "$
 done
 [ "$recovered_ip" = "$protected_ip" ] || fail "--recover changed immutable ClusterIP $protected_ip to $recovered_ip"
 kubectl --context "$context" -n "$controller_ns" logs deployment/local-rwx-controller | grep -Fq 'recovered immutable NFS endpoints from PV annotations'
+wait_pvc_bound blocked
 apply_consumer recovered restart "$cluster-worker"
 kubectl --context "$context" -n "$test_ns" wait pod/recovered --for=condition=Ready --timeout=180s
 kubectl --context "$context" -n "$test_ns" exec recovered -- sh -c 'echo recovered-endpoint > /data/recovery.txt && grep -Fx recovered-endpoint /data/recovery.txt'

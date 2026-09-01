@@ -32,6 +32,7 @@ const (
 
 type ServerEnsurer interface {
 	Ensure(context.Context, string, string, bool) (string, error)
+	Validate(context.Context, string, string, bool, string) error
 }
 
 type DirectoryManager interface {
@@ -68,7 +69,7 @@ func (p *Provisioner) Provision(ctx context.Context, options ext.ProvisionOption
 	if err != nil {
 		return p.provisionFailure(options.PVC, "NodeDiscoveryFailed", fmt.Errorf("cannot list storage nodes; grant the controller permission to list nodes: %w", err))
 	}
-	counts, err := p.volumeCounts(ctx)
+	counts, endpoints, err := p.volumeInventory(ctx)
 	if err != nil {
 		return p.provisionFailure(options.PVC, "VolumeDiscoveryFailed", fmt.Errorf("cannot list existing volumes to select the least-used node; verify API access and retry: %w", err))
 	}
@@ -76,7 +77,18 @@ func (p *Provisioner) Provision(ctx context.Context, options ext.ProvisionOption
 	if err != nil {
 		return p.provisionFailure(options.PVC, "NoStorageNode", err)
 	}
-	clusterIP, err := p.servers.Ensure(ctx, chosen.Name, params.Path, params.RootSquash)
+	clusterIP := ""
+	if endpoint, found := endpoints[chosen.Name]; found {
+		if endpoint.rootPath != params.Path || endpoint.rootSquash != params.RootSquash {
+			return p.provisionFailure(options.PVC, "ServerUnavailable", fmt.Errorf("existing NFS endpoint on node %s uses path %s and rootSquash=%t; use matching immutable shared settings", chosen.Name, endpoint.rootPath, endpoint.rootSquash))
+		}
+		if err := p.servers.Validate(ctx, chosen.Name, params.Path, params.RootSquash, endpoint.clusterIP); err != nil {
+			return p.provisionFailure(options.PVC, "ServerUnavailable", fmt.Errorf("cannot validate immutable NFS endpoint on node %s: %w", chosen.Name, err))
+		}
+		clusterIP = endpoint.clusterIP
+	} else {
+		clusterIP, err = p.servers.Ensure(ctx, chosen.Name, params.Path, params.RootSquash)
+	}
 	if err != nil {
 		return p.provisionFailure(options.PVC, "ServerUnavailable", fmt.Errorf("cannot prepare the NFS server on node %s: %w", chosen.Name, err))
 	}
@@ -141,18 +153,32 @@ func claimObject(pv *corev1.PersistentVolume) *corev1.PersistentVolumeClaim {
 	}
 	return claim
 }
-func (p *Provisioner) volumeCounts(ctx context.Context) (map[string]int, error) {
-	result := map[string]int{}
+func (p *Provisioner) volumeInventory(ctx context.Context) (map[string]int, map[string]recoveryRecord, error) {
+	counts := map[string]int{}
+	endpoints := map[string]recoveryRecord{}
 	volumes, err := p.client.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, pv := range volumes.Items {
 		if pv.Annotations[AnnotationProvisioner] == ProvisionerName {
-			result[pv.Annotations[AnnotationNode]]++
+			counts[pv.Annotations[AnnotationNode]]++
+			record, err := recoveryRecordFromPV(pv.Name, pv.Annotations, pv.Spec.NFS == nil, func() string {
+				if pv.Spec.NFS == nil {
+					return ""
+				}
+				return pv.Spec.NFS.Server
+			}())
+			if err != nil {
+				return nil, nil, err
+			}
+			if existing, found := endpoints[record.node]; found && existing != record {
+				return nil, nil, fmt.Errorf("PVs for node %s contain conflicting immutable endpoint metadata; restore consistency before provisioning", record.node)
+			}
+			endpoints[record.node] = record
 		}
 	}
-	return result, nil
+	return counts, endpoints, nil
 }
 func containsAccessMode(values []corev1.PersistentVolumeAccessMode, wanted corev1.PersistentVolumeAccessMode) bool {
 	for _, value := range values {

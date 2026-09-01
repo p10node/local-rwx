@@ -115,6 +115,8 @@ metadata:
   labels: {app.kubernetes.io/name: local-rwx-controller}
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels: {app.kubernetes.io/name: local-rwx-controller}
   template:

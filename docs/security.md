@@ -18,10 +18,15 @@ The server container itself remains explicitly non-privileged:
 - `privileged: false`;
 - `allowPrivilegeEscalation: false`;
 - seccomp `RuntimeDefault`;
-- all capabilities dropped, then only `CAP_DAC_READ_SEARCH` and `CAP_SYS_RESOURCE` added;
+- the container runtime's default capability set retained, with only
+  `CAP_DAC_READ_SEARCH` and `CAP_SYS_RESOURCE` added explicitly;
 - no `CAP_SYS_ADMIN`.
 
-Do not weaken this distinction by setting the server container privileged.
+Dropping all runtime-default capabilities is not currently supported: the Debian
+Ganesha VFS path needs `set_threadgroups` during root-squashed I/O and fails when
+the complete default set is removed. This limitation was reproduced by the M0
+spike and is tracked explicitly in `PROGRESS.md`. Do not weaken the remaining
+boundary by setting the server container privileged or adding `CAP_SYS_ADMIN`.
 
 ## Network
 

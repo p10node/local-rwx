@@ -3,10 +3,13 @@ package main
 import (
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	clientscheme "k8s.io/client-go/kubernetes/scheme"
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
@@ -61,8 +64,17 @@ func main() {
 	}
 	directories := provisioner.NewJobDirectoryManager(client, namespace, serverImage)
 	backend := provisioner.New(client, servers, directories, recorder)
+	informerFactory := informers.NewSharedInformerFactory(client, 15*time.Minute)
+	claimInformer := informerFactory.Core().V1().PersistentVolumeClaims().Informer()
+	volumeInformer := informerFactory.Core().V1().PersistentVolumes().Informer()
+	classInformer := informerFactory.Storage().V1().StorageClasses().Informer()
 	controller := ext.NewProvisionController(klog.Background(), client, provisioner.ProvisionerName, backend,
-		ext.LeaderElection(true), ext.LeaderElectionNamespace(namespace), ext.MetricsPort(8080), ext.AddFinalizer(true))
+		ext.LeaderElection(true), ext.LeaderElectionNamespace(namespace), ext.MetricsPort(8080), ext.AddFinalizer(true),
+		ext.ClaimsInformer(claimInformer), ext.VolumesInformer(volumeInformer), ext.ClassesInformer(classInformer))
+	informerFactory.Start(ctx.Done())
+	cachesSynced := func() bool {
+		return claimInformer.HasSynced() && volumeInformer.HasSynced() && classInformer.HasSynced()
+	}
 
 	scheme := runtime.NewScheme()
 	_ = clientscheme.AddToScheme(scheme)
@@ -73,7 +85,7 @@ func main() {
 	if err := manager.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		fatal(err, "register health check")
 	}
-	if err := manager.AddReadyzCheck("readyz", healthz.Ping); err != nil {
+	if err := manager.AddReadyzCheck("readyz", provisionerReadiness(controller.HasRun, cachesSynced)); err != nil {
 		fatal(err, "register readiness check")
 	}
 
@@ -81,6 +93,18 @@ func main() {
 	ctrl.Log.Info("starting local-rwx controller", "version", version, "namespace", namespace)
 	if err := manager.Start(ctx); err != nil {
 		fatal(err, "run controller-runtime manager")
+	}
+}
+
+func provisionerReadiness(hasRun, cachesSynced func() bool) healthz.Checker {
+	return func(_ *http.Request) error {
+		if !hasRun() {
+			return fmt.Errorf("provisioner has not acquired leadership")
+		}
+		if !cachesSynced() {
+			return fmt.Errorf("provisioner informer caches have not synchronized")
+		}
+		return nil
 	}
 }
 

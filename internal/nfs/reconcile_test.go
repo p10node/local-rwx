@@ -53,6 +53,11 @@ func assertDeploymentSafety(t *testing.T, dep *appsv1.Deployment, nodeName, host
 	if len(gotCaps) != 2 || gotCaps[0] != "DAC_READ_SEARCH" || gotCaps[1] != "SYS_RESOURCE" {
 		t.Fatalf("capabilities = %v", gotCaps)
 	}
+	for _, capability := range container.SecurityContext.Capabilities.Drop {
+		if capability == "ALL" {
+			t.Fatal("dropping all runtime-default capabilities breaks Ganesha VFS set_threadgroups under root squash")
+		}
+	}
 	if pod.Volumes[0].HostPath == nil || pod.Volumes[0].HostPath.Path != hostPath {
 		t.Fatalf("hostPath = %#v", pod.Volumes)
 	}
@@ -71,6 +76,23 @@ func TestEnsureServerIsIdempotent(t *testing.T) {
 	}
 	if first != second {
 		t.Fatalf("ClusterIP changed: %s -> %s", first, second)
+	}
+}
+
+func TestEnsureExistingServerDoesNotApplyImageDriftOnProvisioningPath(t *testing.T) {
+	client := fakeWithServiceIPs()
+	if _, err := NewEnsurer(client, "local-rwx-server", "server:old").Ensure(context.Background(), "worker-a", "/data", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewEnsurer(client, "local-rwx-server", "server:new").Ensure(context.Background(), "worker-a", "/data", true); err != nil {
+		t.Fatal(err)
+	}
+	dep, err := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), ServerName("worker-a"), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := dep.Spec.Template.Spec.Containers[0].Image; got != "server:old" {
+		t.Fatalf("existing server image=%q after PVC hot-path Ensure, want server:old", got)
 	}
 }
 

@@ -21,6 +21,8 @@ import (
 type fakeServer struct {
 	ip          string
 	calls       int
+	validations int
+	validateErr error
 	recoveries  int
 	recoveredIP string
 }
@@ -28,6 +30,11 @@ type fakeServer struct {
 func (f *fakeServer) Ensure(context.Context, string, string, bool) (string, error) {
 	f.calls++
 	return f.ip, nil
+}
+
+func (f *fakeServer) Validate(context.Context, string, string, bool, string) error {
+	f.validations++
+	return f.validateErr
 }
 
 func (f *fakeServer) Recover(_ context.Context, _, _ string, _ bool, clusterIP string) (string, error) {
@@ -99,6 +106,45 @@ func TestProvisionFailsAndEmitsEventWhenVolumeCountsCannotBeListed(t *testing.T)
 	}
 }
 
+func TestProvisionValidatesRecordedEndpointWithoutReconcilingServer(t *testing.T) {
+	existing := existingPVForProvision("worker-a", "10.96.9.9")
+	client := fake.NewSimpleClientset(readyNodeForProvision("worker-a"), existing)
+	server := &fakeServer{ip: "10.96.1.44"}
+	p := New(client, server, &fakeDirectories{}, record.NewFakeRecorder(20))
+	pvc := pvcForProvision("next", "uid-next")
+
+	pv, _, err := p.Provision(context.Background(), ext.ProvisionOptions{PVName: "pvc-uid-next", PVC: pvc, StorageClass: &storagev1.StorageClass{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if server.calls != 0 || server.validations != 1 {
+		t.Fatalf("server calls=%d validations=%d, want validation only", server.calls, server.validations)
+	}
+	if pv.Spec.NFS.Server != "10.96.9.9" {
+		t.Fatalf("PV server=%q, want recorded immutable ClusterIP", pv.Spec.NFS.Server)
+	}
+}
+
+func TestProvisionRefusesMissingRecordedEndpointWithActionableEvent(t *testing.T) {
+	client := fake.NewSimpleClientset(readyNodeForProvision("worker-a"), existingPVForProvision("worker-a", "10.96.9.9"))
+	recorder := record.NewFakeRecorder(20)
+	server := &fakeServer{validateErr: errors.New("Service is missing; run the controller once with --recover")}
+	p := New(client, server, &fakeDirectories{}, recorder)
+
+	_, _, err := p.Provision(context.Background(), ext.ProvisionOptions{PVName: "pvc-uid-next", PVC: pvcForProvision("next", "uid-next"), StorageClass: &storagev1.StorageClass{}})
+	if err == nil || !strings.Contains(err.Error(), "--recover") {
+		t.Fatalf("Provision() error=%v", err)
+	}
+	select {
+	case event := <-recorder.Events:
+		if !strings.Contains(event, "Warning ServerUnavailable") || !strings.Contains(event, "--recover") {
+			t.Fatalf("event=%q", event)
+		}
+	default:
+		t.Fatal("expected actionable PVC Warning Event")
+	}
+}
+
 func TestDeleteUsesPersistedBookkeepingAndArchivePolicy(t *testing.T) {
 	client := fake.NewSimpleClientset()
 	dirs := &fakeDirectories{}
@@ -133,4 +179,18 @@ func TestRecoverServersUsesPVBookkeepingToPinClusterIP(t *testing.T) {
 
 func readyNodeForProvision(name string) *corev1.Node {
 	return &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}, Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}}}
+}
+
+func pvcForProvision(name string, uid types.UID) *corev1.PersistentVolumeClaim {
+	return &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "team", UID: uid}, Spec: corev1.PersistentVolumeClaimSpec{AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany}}}
+}
+
+func existingPVForProvision(node, clusterIP string) *corev1.PersistentVolume {
+	return &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "existing", Annotations: map[string]string{
+		AnnotationProvisioner: ProvisionerName,
+		AnnotationNode:        node,
+		AnnotationRootPath:    "/var/lib/local-rwx",
+		AnnotationRootSquash:  "true",
+		AnnotationServiceIP:   clusterIP,
+	}}, Spec: corev1.PersistentVolumeSpec{PersistentVolumeSource: corev1.PersistentVolumeSource{NFS: &corev1.NFSVolumeSource{Server: clusterIP, Path: "/export/pvc-existing"}}}}
 }
