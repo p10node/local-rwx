@@ -2,17 +2,20 @@ package provisioner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/record"
 	ext "sigs.k8s.io/sig-storage-lib-external-provisioner/v10/controller"
 
+	localagent "github.com/p10node/local-rwx/internal/agent"
 	localmetrics "github.com/p10node/local-rwx/internal/metrics"
 	nodeselect "github.com/p10node/local-rwx/internal/node"
 )
@@ -54,15 +57,35 @@ type modeDirectoryManager interface {
 }
 
 type Provisioner struct {
-	client      kubernetes.Interface
-	servers     ServerEnsurer
-	directories DirectoryManager
-	recorder    record.EventRecorder
-	now         func() time.Time
+	client           kubernetes.Interface
+	servers          ServerEnsurer
+	directories      DirectoryManager
+	recorder         record.EventRecorder
+	now              func() time.Time
+	dedicatedEnabled bool
+	reportNamespace  string
 }
 
 func New(client kubernetes.Interface, servers ServerEnsurer, directories DirectoryManager, recorder record.EventRecorder) *Provisioner {
-	return &Provisioner{client: client, servers: servers, directories: directories, recorder: recorder, now: time.Now}
+	return &Provisioner{client: client, servers: servers, directories: directories, recorder: recorder, now: time.Now, reportNamespace: localagent.ReportNamespace}
+}
+
+// EnableDedicated opts this controller into provisioning dedicated-mode volumes.
+// Dedicated mode is experimental: standard NetworkPolicy around an in-tree NFS
+// ClusterIP cannot portably distinguish an authorized kernel mount from arbitrary
+// pod TCP after Service NAT, so per-volume network isolation is not guaranteed.
+// Deletion and cleanup of existing dedicated volumes stay available regardless,
+// so disabling the flag never strands a provisioned volume.
+func (p *Provisioner) EnableDedicated() {
+	p.dedicatedEnabled = true
+}
+
+// SetReportNamespace points node selection at the namespace holding the agent
+// free-space leases. It must match the namespace the agent DaemonSet runs in.
+func (p *Provisioner) SetReportNamespace(namespace string) {
+	if namespace != "" {
+		p.reportNamespace = namespace
+	}
 }
 
 func (p *Provisioner) InitializeMetrics(ctx context.Context) error {
@@ -85,9 +108,26 @@ func (p *Provisioner) InitializeMetrics(ctx context.Context) error {
 	return nil
 }
 
-func (p *Provisioner) Provision(ctx context.Context, options ext.ProvisionOptions) (*corev1.PersistentVolume, ext.ProvisioningState, error) {
+func (p *Provisioner) Provision(ctx context.Context, options ext.ProvisionOptions) (pv *corev1.PersistentVolume, state ext.ProvisioningState, resultErr error) {
 	started := time.Now()
 	defer func() { localmetrics.ProvisionLatency.Observe(time.Since(started).Seconds()) }()
+	var preparedDedicated dedicatedServerEnsurer
+	defer func() {
+		if resultErr == nil || preparedDedicated == nil {
+			return
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		if _, err := p.client.CoreV1().PersistentVolumes().Get(cleanupCtx, options.PVName, metav1.GetOptions{}); err == nil {
+			return
+		} else if !apierrors.IsNotFound(err) {
+			resultErr = errors.Join(resultErr, fmt.Errorf("fence dedicated endpoint cleanup on PV %s: %w", options.PVName, err))
+			return
+		}
+		if err := preparedDedicated.DeleteDedicated(cleanupCtx, options.PVName); err != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("rollback dedicated endpoint after provisioning failure: %w", err))
+		}
+	}()
 	if options.PVC == nil || options.StorageClass == nil {
 		return nil, ext.ProvisioningFinished, fmt.Errorf("PVC and StorageClass are required; retry after Kubernetes supplies the claim and class")
 	}
@@ -102,6 +142,10 @@ func (p *Provisioner) Provision(ctx context.Context, options ext.ProvisionOption
 	} else if !containsAccessMode(options.PVC.Spec.AccessModes, corev1.ReadWriteMany) {
 		return p.provisionFailure(options.PVC, "UnsupportedAccessMode", fmt.Errorf("local-rwx %s mode requires ReadWriteMany; add ReadWriteMany to the PVC accessModes", params.Mode))
 	}
+	mountOptions, err := safeMountOptions(options.StorageClass.MountOptions)
+	if err != nil && params.Mode != "hostpath" {
+		return p.provisionFailure(options.PVC, "UnsafeMountOptions", err)
+	}
 	if params.Mode != "hostpath" && knownDatabase(options.PVC.Labels["app.kubernetes.io/name"]) {
 		p.recorder.Eventf(options.PVC, corev1.EventTypeWarning, "DatabaseOnNFS", "Database %s is unsafe on NFS; use StorageClass local-rwx-hostpath (ReadWriteOnce) instead. This is an advisory hint; provisioning continues.", options.PVC.Labels["app.kubernetes.io/name"])
 	}
@@ -109,11 +153,15 @@ func (p *Provisioner) Provision(ctx context.Context, options ext.ProvisionOption
 	if err != nil {
 		return p.provisionFailure(options.PVC, "NodeDiscoveryFailed", fmt.Errorf("cannot list storage nodes; grant the controller permission to list nodes: %w", err))
 	}
+	leases, err := p.client.CoordinationV1().Leases(p.reportNamespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return p.provisionFailure(options.PVC, "NodeDiscoveryFailed", fmt.Errorf("cannot list agent free-space leases in namespace %s; grant the controller permission to list leases there: %w", p.reportNamespace, err))
+	}
 	counts, endpoints, err := p.volumeInventory(ctx)
 	if err != nil {
 		return p.provisionFailure(options.PVC, "VolumeDiscoveryFailed", fmt.Errorf("cannot list existing volumes to select the least-used node; verify API access and retry: %w", err))
 	}
-	chosen, err := nodeselect.Select(nodes.Items, options.PVC, options.StorageClass.Parameters, counts)
+	chosen, err := nodeselect.Select(nodes.Items, nodeselect.ReportsFromLeases(leases.Items), options.PVC, options.StorageClass.Parameters, counts)
 	if err != nil {
 		return p.provisionFailure(options.PVC, "NoStorageNode", err)
 	}
@@ -137,6 +185,9 @@ func (p *Provisioner) Provision(ctx context.Context, options ext.ProvisionOption
 			}
 		}
 	case "dedicated":
+		if !p.dedicatedEnabled {
+			return p.provisionFailure(options.PVC, "ModeNotEnabled", fmt.Errorf("dedicated mode is experimental and disabled in this release because its per-volume network isolation is not portable; use a StorageClass with mode: shared, or start the controller with --enable-dedicated to accept that limitation"))
+		}
 		dedicated, ok := p.servers.(dedicatedServerEnsurer)
 		if !ok {
 			return p.provisionFailure(options.PVC, "ServerUnavailable", fmt.Errorf("controller does not support dedicated servers; upgrade local-rwx and retry"))
@@ -145,6 +196,7 @@ func (p *Provisioner) Provision(ctx context.Context, options ext.ProvisionOption
 		if err != nil {
 			return p.provisionFailure(options.PVC, "ServerUnavailable", fmt.Errorf("cannot prepare dedicated NFS server on node %s: %w", chosen.Name, err))
 		}
+		preparedDedicated = dedicated
 	}
 
 	hostPath, exportPath, err := ModeVolumePaths(params.Path, params.Mode, options.PVC.UID)
@@ -162,18 +214,18 @@ func (p *Provisioner) Provision(ctx context.Context, options ext.ProvisionOption
 
 	capacity := options.PVC.Spec.Resources.Requests[corev1.ResourceStorage]
 	volumeMode := corev1.PersistentVolumeFilesystem
-	pv := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: options.PVName, Annotations: map[string]string{
+	pv = &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: options.PVName, Annotations: map[string]string{
 		AnnotationProvisioner: ProvisionerName, AnnotationServiceIP: clusterIP, AnnotationNode: chosen.Name, AnnotationRootPath: params.Path,
 		AnnotationPVCUID: string(options.PVC.UID), AnnotationClaimNamespace: options.PVC.Namespace, AnnotationClaimName: options.PVC.Name,
 		AnnotationArchive: strconv.FormatBool(params.ArchiveOnDelete), AnnotationRootSquash: strconv.FormatBool(params.RootSquash), AnnotationMode: params.Mode,
 	}}, Spec: corev1.PersistentVolumeSpec{PersistentVolumeReclaimPolicy: corev1.PersistentVolumeReclaimDelete, AccessModes: append([]corev1.PersistentVolumeAccessMode(nil), options.PVC.Spec.AccessModes...), Capacity: corev1.ResourceList{corev1.ResourceStorage: capacity}, VolumeMode: &volumeMode}}
 	if params.Mode == "hostpath" {
 		typeDir := corev1.HostPathDirectoryOrCreate
-		pv.Spec.PersistentVolumeSource.HostPath = &corev1.HostPathVolumeSource{Path: hostPath, Type: &typeDir}
+		pv.Spec.HostPath = &corev1.HostPathVolumeSource{Path: hostPath, Type: &typeDir}
 		pv.Spec.NodeAffinity = &corev1.VolumeNodeAffinity{Required: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: corev1.LabelHostname, Operator: corev1.NodeSelectorOpIn, Values: []string{chosen.Name}}}}}}}
 	} else {
-		pv.Spec.MountOptions = []string{"nfsvers=4.1", "hard", "noatime", "nodiratime", "nconnect=4"}
-		pv.Spec.PersistentVolumeSource.NFS = &corev1.NFSVolumeSource{Server: clusterIP, Path: exportPath}
+		pv.Spec.MountOptions = mountOptions
+		pv.Spec.NFS = &corev1.NFSVolumeSource{Server: clusterIP, Path: exportPath}
 		if fsid != 0 {
 			pv.Annotations[AnnotationFSID] = strconv.FormatUint(uint64(fsid), 10)
 		}
@@ -293,4 +345,39 @@ func knownDatabase(name string) bool {
 		return true
 	}
 	return false
+}
+
+func safeMountOptions(configured []string) ([]string, error) {
+	if len(configured) == 0 {
+		return []string{"nfsvers=4.1", "hard", "noatime", "nodiratime"}, nil
+	}
+	result := append([]string(nil), configured...)
+	hasNFS41 := false
+	hasHard := false
+	for _, entry := range result {
+		for _, option := range strings.Split(entry, ",") {
+			normalized := strings.ToLower(strings.TrimSpace(option))
+			key, value, hasValue := strings.Cut(normalized, "=")
+			switch {
+			case normalized == "soft" || normalized == "softerr":
+				return nil, fmt.Errorf("NFS mount option %s has unsafe soft-failure semantics across server restarts and can corrupt data; remove it and use hard", normalized)
+			case normalized == "hard":
+				hasHard = true
+			case (key == "vers" || key == "nfsvers") && hasValue:
+				if value != "4.1" {
+					return nil, fmt.Errorf("local-rwx servers support only NFSv4.1; replace %s with nfsvers=4.1", normalized)
+				}
+				hasNFS41 = true
+			case normalized == "udp" || (key == "proto" && hasValue && value == "udp") || (key == "mountproto" && hasValue && value == "udp"):
+				return nil, fmt.Errorf("local-rwx NFSv4.1 endpoints support TCP only; remove mount option %s", normalized)
+			}
+		}
+	}
+	if !hasNFS41 {
+		return nil, fmt.Errorf("custom NFS mountOptions must include nfsvers=4.1 because local-rwx endpoints support only NFSv4.1")
+	}
+	if !hasHard {
+		return nil, fmt.Errorf("custom NFS mountOptions must include hard; soft-failure semantics can corrupt data across server restarts")
+	}
+	return result, nil
 }

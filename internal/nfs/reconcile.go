@@ -6,6 +6,7 @@ import (
 	"net"
 	"regexp"
 	"strings"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -15,6 +16,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/util/retry"
 )
 
 const (
@@ -26,9 +28,10 @@ const (
 )
 
 type Ensurer struct {
-	client    kubernetes.Interface
-	namespace string
-	image     string
+	client       kubernetes.Interface
+	namespace    string
+	image        string
+	validateOnly bool
 }
 
 func NewEnsurer(client kubernetes.Interface, namespace, image string) *Ensurer {
@@ -127,13 +130,46 @@ func (e *Ensurer) ensureNormal(ctx context.Context, nodeName, hostPath string, r
 	if err := validatePDB(pdb, name); err != nil {
 		return "", err
 	}
-	return svc.Spec.ClusterIP, nil
+	return e.renewSharedProvisioningLease(ctx, nodeName, hostPath, rootSquash)
+}
+
+func (e *Ensurer) renewSharedProvisioningLease(ctx context.Context, nodeName, hostPath string, rootSquash bool) (string, error) {
+	name := ServerName(nodeName)
+	clusterIP := ""
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		svc, err := e.client.CoreV1().Services(e.namespace).Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if err := validateService(svc, nodeName, hostPath, rootSquash, ""); err != nil {
+			return err
+		}
+		if svc.Annotations == nil {
+			svc.Annotations = map[string]string{}
+		}
+		svc.Annotations[AnnotationProvisioningSince] = time.Now().UTC().Format(time.RFC3339Nano)
+		delete(svc.Annotations, AnnotationIdleSince)
+		updated, err := e.client.CoreV1().Services(e.namespace).Update(ctx, svc, metav1.UpdateOptions{})
+		if err == nil {
+			clusterIP = updated.Spec.ClusterIP
+		}
+		return err
+	})
+	if err != nil {
+		return "", fmt.Errorf("renew shared endpoint provisioning lease %s: %w", name, err)
+	}
+	return clusterIP, nil
 }
 
 func (e *Ensurer) ensure(ctx context.Context, nodeName, hostPath string, rootSquash bool, requestedClusterIP string, reconcileExisting bool) (string, error) {
 	name := ServerName(nodeName)
 	labels := serverLabels(name)
-	annotations := map[string]string{AnnotationNode: nodeName, AnnotationPath: hostPath, AnnotationSquash: fmt.Sprint(rootSquash)}
+	annotations := map[string]string{
+		AnnotationNode:              nodeName,
+		AnnotationPath:              hostPath,
+		AnnotationSquash:            fmt.Sprint(rootSquash),
+		AnnotationProvisioningSince: time.Now().UTC().Format(time.RFC3339Nano),
+	}
 	if !reconcileExisting {
 		svc, err := e.client.CoreV1().Services(e.namespace).Create(ctx, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: e.namespace, Labels: labels, Annotations: annotations, Finalizers: []string{ResourceFinalizer}}, Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeClusterIP, SessionAffinity: corev1.ServiceAffinityNone, Selector: labels, Ports: []corev1.ServicePort{{Name: "nfs", Protocol: corev1.ProtocolTCP, Port: 2049, TargetPort: intstr.FromInt32(2049)}}}}, metav1.CreateOptions{})
 		if err != nil {
@@ -180,7 +216,7 @@ func (e *Ensurer) ensureDeployment(ctx context.Context, name string, labels, ann
 	replicas := int32(1)
 	privileged, escalation, automountToken := false, false, false
 	typeDir := corev1.HostPathDirectoryOrCreate
-	dep := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: e.namespace, Labels: labels, Annotations: annotations, Finalizers: []string{ResourceFinalizer}}, Spec: appsv1.DeploymentSpec{Replicas: &replicas, Selector: &metav1.LabelSelector{MatchLabels: labels}, Strategy: appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType}, Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels, Annotations: annotations}, Spec: corev1.PodSpec{PriorityClassName: "system-cluster-critical", RestartPolicy: corev1.RestartPolicyAlways, AutomountServiceAccountToken: &automountToken, Affinity: &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchFields: []corev1.NodeSelectorRequirement{{Key: "metadata.name", Operator: corev1.NodeSelectorOpIn, Values: []string{nodeName}}}}}}}}, Containers: []corev1.Container{{Name: "server", Image: e.image, ImagePullPolicy: corev1.PullIfNotPresent, Env: []corev1.EnvVar{{Name: "LOCAL_RWX_ROOT_SQUASH", Value: fmt.Sprint(rootSquash)}}, Ports: []corev1.ContainerPort{{Name: "nfs", ContainerPort: 2049, Protocol: corev1.ProtocolTCP}}, ReadinessProbe: &corev1.Probe{ProbeHandler: corev1.ProbeHandler{TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(2049)}}, InitialDelaySeconds: 1, PeriodSeconds: 2, TimeoutSeconds: 1, FailureThreshold: 3}, Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceMemory: apiresource.MustParse("16Mi"), corev1.ResourceCPU: apiresource.MustParse("10m")}}, SecurityContext: &corev1.SecurityContext{Privileged: &privileged, AllowPrivilegeEscalation: &escalation, Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"DAC_READ_SEARCH", "SYS_RESOURCE"}}, SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}}, VolumeMounts: []corev1.VolumeMount{{Name: "data", MountPath: "/export"}}}}, Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: hostPath, Type: &typeDir}}}}}}}}
+	dep := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: e.namespace, Labels: labels, Annotations: annotations, Finalizers: []string{ResourceFinalizer}}, Spec: appsv1.DeploymentSpec{Replicas: &replicas, Selector: &metav1.LabelSelector{MatchLabels: labels}, Strategy: appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType}, Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels, Annotations: annotations}, Spec: corev1.PodSpec{PriorityClassName: "system-cluster-critical", RestartPolicy: corev1.RestartPolicyAlways, AutomountServiceAccountToken: &automountToken, Affinity: &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchFields: []corev1.NodeSelectorRequirement{{Key: "metadata.name", Operator: corev1.NodeSelectorOpIn, Values: []string{nodeName}}}}}}}}, Containers: []corev1.Container{{Name: "server", Image: e.image, ImagePullPolicy: corev1.PullIfNotPresent, Env: []corev1.EnvVar{{Name: "LOCAL_RWX_ROOT_SQUASH", Value: fmt.Sprint(rootSquash)}}, Ports: []corev1.ContainerPort{{Name: "nfs", ContainerPort: 2049, Protocol: corev1.ProtocolTCP}}, ReadinessProbe: serverReadinessProbe(), Resources: serverResourceRequirements(), SecurityContext: &corev1.SecurityContext{Privileged: &privileged, AllowPrivilegeEscalation: &escalation, Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"DAC_READ_SEARCH", "SYS_RESOURCE"}}, SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}}, VolumeMounts: []corev1.VolumeMount{{Name: "data", MountPath: "/export"}}}}, Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: hostPath, Type: &typeDir}}}}}}}}
 	if !reconcileExisting {
 		_, err := e.client.AppsV1().Deployments(e.namespace).Create(ctx, dep, metav1.CreateOptions{})
 		if err != nil {
@@ -210,6 +246,9 @@ func validateService(svc *corev1.Service, nodeName, hostPath string, rootSquash 
 	}
 	if svc.Annotations[AnnotationPath] != hostPath || svc.Annotations[AnnotationNode] != nodeName || svc.Annotations[AnnotationSquash] != fmt.Sprint(rootSquash) {
 		return fmt.Errorf("NFS server %s already uses different immutable shared settings; use the same path and rootSquash settings for every shared StorageClass on node %s", svc.Name, nodeName)
+	}
+	if !sameStringMap(svc.Labels, serverLabels(svc.Name)) {
+		return fmt.Errorf("NFS Service %s managed identity labels drifted; run --recover before provisioning", svc.Name)
 	}
 	if !hasString(svc.Finalizers, ResourceFinalizer) {
 		return fmt.Errorf("NFS Service %s is missing protection finalizer %s; run --recover before provisioning", svc.Name, ResourceFinalizer)
@@ -260,7 +299,7 @@ func validateDeployment(dep *appsv1.Deployment, nodeName, hostPath string, rootS
 		return fmt.Errorf("NFS server Deployment %s does not mount recorded hostPath %s; run --recover before provisioning", name, hostPath)
 	}
 	container, found := namedContainer(pod.Containers, "server")
-	if !found || len(container.Command) != 0 || len(container.Args) != 0 || container.WorkingDir != "" || container.Lifecycle != nil || container.LivenessProbe != nil || !safeReadinessProbe(container.ReadinessProbe) || container.StartupProbe != nil || container.Stdin || container.StdinOnce || container.TTY || container.ImagePullPolicy != corev1.PullIfNotPresent || len(container.Env) != 1 || container.Env[0].ValueFrom != nil || len(container.Ports) != 1 || container.Ports[0].Name != "nfs" || container.Ports[0].Protocol != corev1.ProtocolTCP || container.Ports[0].ContainerPort != 2049 || container.Ports[0].HostPort != 0 || container.Ports[0].HostIP != "" || !hasExportMount(container.VolumeMounts) || !hasEnvValue(container.Env, "LOCAL_RWX_ROOT_SQUASH", fmt.Sprint(rootSquash)) {
+	if !found || len(container.Command) != 0 || len(container.Args) != 0 || container.WorkingDir != "" || container.Lifecycle != nil || container.LivenessProbe != nil || !safeReadinessProbe(container.ReadinessProbe) || !safeServerResources(container.Resources) || container.StartupProbe != nil || container.Stdin || container.StdinOnce || container.TTY || container.ImagePullPolicy != corev1.PullIfNotPresent || len(container.Env) != 1 || container.Env[0].ValueFrom != nil || len(container.Ports) != 1 || container.Ports[0].Name != "nfs" || container.Ports[0].Protocol != corev1.ProtocolTCP || container.Ports[0].ContainerPort != 2049 || container.Ports[0].HostPort != 0 || container.Ports[0].HostIP != "" || !hasExportMount(container.VolumeMounts) || !hasEnvValue(container.Env, "LOCAL_RWX_ROOT_SQUASH", fmt.Sprint(rootSquash)) {
 		return fmt.Errorf("NFS server Deployment %s pod template no longer matches immutable export/root-squash settings; run --recover before provisioning", name)
 	}
 	if !safeServerSecurityContext(container.SecurityContext) {
@@ -273,14 +312,14 @@ func validateDeployment(dep *appsv1.Deployment, nodeName, hostPath string, rootS
 		return fmt.Errorf("NFS server Deployment %s must retain one replica with Recreate strategy; run --recover before provisioning", name)
 	}
 	expectedLabels := serverLabels(name)
-	if !sameStringMap(dep.Spec.Template.Labels, expectedLabels) || dep.Spec.Selector == nil || len(dep.Spec.Selector.MatchExpressions) != 0 || !sameStringMap(dep.Spec.Selector.MatchLabels, expectedLabels) {
+	if !sameStringMap(dep.Labels, expectedLabels) || !sameStringMap(dep.Spec.Template.Labels, expectedLabels) || dep.Spec.Selector == nil || len(dep.Spec.Selector.MatchExpressions) != 0 || !sameStringMap(dep.Spec.Selector.MatchLabels, expectedLabels) {
 		return fmt.Errorf("NFS server Deployment %s labels or selector no longer target its pinned pod; run --recover before provisioning", name)
 	}
 	return nil
 }
 
 func validatePDB(pdb *policyv1.PodDisruptionBudget, serverName string) error {
-	if pdb.DeletionTimestamp != nil || pdb.Spec.MinAvailable == nil || pdb.Spec.MinAvailable.IntValue() != 1 || pdb.Spec.Selector == nil || len(pdb.Spec.Selector.MatchExpressions) != 0 || !sameStringMap(pdb.Spec.Selector.MatchLabels, serverLabels(serverName)) {
+	if pdb.DeletionTimestamp != nil || !sameStringMap(pdb.Labels, serverLabels(serverName)) || pdb.Spec.MinAvailable == nil || pdb.Spec.MinAvailable.IntValue() != 1 || pdb.Spec.Selector == nil || len(pdb.Spec.Selector.MatchExpressions) != 0 || !sameStringMap(pdb.Spec.Selector.MatchLabels, serverLabels(serverName)) {
 		return fmt.Errorf("NFS server PodDisruptionBudget %s no longer protects one pinned server replica; run --recover before provisioning", pdb.Name)
 	}
 	return nil
@@ -320,7 +359,27 @@ func hasBackingVolume(volumes []corev1.Volume, hostPath string) bool {
 }
 
 func safeReadinessProbe(probe *corev1.Probe) bool {
-	return probe != nil && probe.TCPSocket != nil && probe.TCPSocket.Port == intstr.FromInt32(2049) && probe.Exec == nil && probe.HTTPGet == nil && probe.GRPC == nil
+	if probe == nil || probe.TCPSocket == nil || probe.TCPSocket.Port != intstr.FromInt32(2049) || probe.Exec != nil || probe.HTTPGet != nil || probe.GRPC != nil {
+		return false
+	}
+	return probe.InitialDelaySeconds == 1 && probe.PeriodSeconds == 2 && probe.TimeoutSeconds == 1 && probe.FailureThreshold == 3 && (probe.SuccessThreshold == 0 || probe.SuccessThreshold == 1) && probe.TerminationGracePeriodSeconds == nil
+}
+
+func serverReadinessProbe() *corev1.Probe {
+	return &corev1.Probe{ProbeHandler: corev1.ProbeHandler{TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(2049)}}, InitialDelaySeconds: 1, PeriodSeconds: 2, TimeoutSeconds: 1, FailureThreshold: 3}
+}
+
+func serverResourceRequirements() corev1.ResourceRequirements {
+	return corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceMemory: apiresource.MustParse("16Mi"), corev1.ResourceCPU: apiresource.MustParse("10m")}}
+}
+
+func safeServerResources(resources corev1.ResourceRequirements) bool {
+	if len(resources.Limits) != 0 || len(resources.Claims) != 0 || len(resources.Requests) != 2 {
+		return false
+	}
+	cpu, hasCPU := resources.Requests[corev1.ResourceCPU]
+	memory, hasMemory := resources.Requests[corev1.ResourceMemory]
+	return hasCPU && hasMemory && cpu.Cmp(apiresource.MustParse("10m")) == 0 && memory.Cmp(apiresource.MustParse("16Mi")) == 0
 }
 
 func namedContainer(containers []corev1.Container, name string) (corev1.Container, bool) {

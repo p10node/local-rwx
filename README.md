@@ -19,7 +19,7 @@ Use local-rwx when several pods need the same files and node-loss recovery can c
 
 ## Quickstart
 
-Every eligible Kubernetes node must have `mount.nfs` (`nfs-common` on Debian/Ubuntu or `nfs-utils` on RHEL/Fedora). Once release images exist:
+local-rwx v0.3.0 targets Kubernetes 1.35, 1.36, and 1.37; the release support claim is made only after all three CI matrix jobs pass. Helm and the controller reject versions below 1.35. Every eligible node must have `mount.nfs` (`nfs-common` on Debian/Ubuntu or `nfs-utils` on RHEL/Fedora); the installed agent reports an actionable Warning when it is missing. Once release images exist:
 
 ```sh
 kubectl apply -f deploy/manifest/local-rwx.yaml
@@ -38,7 +38,7 @@ YAML
 kubectl wait pvc/shared --for=jsonpath='{.status.phase}'=Bound --timeout=120s
 ```
 
-The default StorageClass uses shared mode, `/var/lib/local-rwx`, `archiveOnDelete=true`, `rootSquash=true`, and hard NFSv4.1 mounts. Capacity is advisory in this release. `local-rwx-hostpath` is a separate RWO class with `WaitForFirstConsumer` scheduling.
+The default StorageClass uses shared mode, `/var/lib/local-rwx`, `archiveOnDelete=true`, `rootSquash=true`, and hard NFSv4.1 mounts. Capacity is advisory in this release. `local-rwx-hostpath` is a separate RWO class with `WaitForFirstConsumer` scheduling. Shared is the only supported RWX mode in v0.3.0; `mode: dedicated` is experimental and refused unless the controller runs with `--enable-dedicated`.
 
 For local validation:
 
@@ -54,6 +54,7 @@ make e2e
 - Ganesha's shared export FSID and NFSv4 recovery state persist under the backing hostPath, so server restarts do not change file handles.
 - The server is non-privileged, but its required hostPath and two Linux capabilities require the dedicated `local-rwx-server` namespace to use Pod Security `privileged` enforcement.
 - NFS `sec=sys` is suitable for a trusted cluster, not hostile multi-tenancy.
+- Shared endpoints have no default NetworkPolicy because restrictive peers break legitimate cross-node mounts on tested Calico; dedicated endpoints get exact-selector policies allowing node IPs and pod CIDRs, but those are exposure reduction rather than workload authentication. Live placement changes have both blocked legitimate mounts and allowed outsider traffic, so dedicated isolation is not a portable release guarantee under the current architecture. Dedicated mode is therefore off by default in v0.3.0 and is not covered by release acceptance; enabling it never claims an isolation boundary.
 - Draining or losing the selected data node makes every volume on it unavailable. There is no automatic failover or replication.
 - Deleting a PVC archives its data by default. Set StorageClass parameter `archiveOnDelete: "false"` only when permanent removal is intended.
 - Mount options are copied into each PV at provision time. Changing a StorageClass does not update existing volumes.
@@ -62,7 +63,7 @@ See `docs/modes.md`, `docs/runbook.md`, `docs/migration.md`, `docs/troubleshooti
 
 ## Recovering an accidentally removed Service
 
-The normal finalizer prevents deletion while PVs reference a Service. If an administrator forcibly removed that protection and the Service is gone, `--recover` reconstructs missing server resources at the ClusterIPs recorded in PV annotations. Stop application changes first and verify that the old IP has not been allocated elsewhere.
+The normal finalizer prevents deletion while PVs reference a Service. If an administrator forcibly removed that protection from a shared endpoint and the Service is gone, `--recover` reconstructs missing shared-server resources at the ClusterIPs recorded in PV annotations. Dedicated endpoint recovery is not automated in v0.3.0; restore its resources from a captured manifest or migrate/restore the data. Stop application changes first and verify that the old IP has not been allocated elsewhere.
 
 ```sh
 kubectl -n local-rwx-system patch deployment local-rwx-controller --type=json \

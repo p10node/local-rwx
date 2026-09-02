@@ -55,7 +55,7 @@ So the bet is **execution, not invention**:
 
 1. **Zero-config install** — the others make you supply a server or a backing PVC first.
 2. **Server lifecycle is the controller's job** — create, place, restart, GC. Nobody else does this outside Longhorn.
-3. **Modes in one StorageClass** (`shared` / `dedicated` / `hostpath`) — pick isolation vs pod count per workload.
+3. **Modes in one StorageClass** (`shared` / `hostpath`, plus experimental `dedicated`) — pick isolation vs pod count per workload.
 4. **Maintained + honest docs** — the archived projects died from neglect and unclear scope, not from bad architecture. Being alive is the differentiator.
 
 Non-goals, stated up front: no replication, no sync HA, no distributed FS. Those are
@@ -104,12 +104,10 @@ may not need. If you need that guarantee, use Longhorn — it is the right tool.
 
 ### Client-side cache is the real win for shared reads
 
-For the read-many case, most requests should never reach the server. Tunables to ship as
-defaults and document:
+For the read-many case, most requests should never reach the server. Potential client tunables; only options with a fail-closed compatibility story ship as defaults:
 
-- `nconnect=4..8` — parallel TCP connections, removes head-of-line blocking on cold reads.
-- `actimeo` / `acregmin|acregmax` — attribute cache. Read-mostly data tolerates a long
-  window; ship a `readMostly: "true"` StorageClass param that sets a generous `actimeo`.
+- `nconnect=4..8` — operator opt-in only after every eligible kernel is verified; it is not a v0.3 zero-config default because mount options are immutable.
+- `actimeo` / `acregmin|acregmax` — attribute-cache tuning remains post-v0.3; no `readMostly` parameter ships yet.
 - `ro` mounts for ROX consumers — lets the client cache far more aggressively.
 - `noatime`, `nodiratime` — kill pointless write traffic from readers.
 - NFSv4.1+ **delegations** — server hands the client authority, repeat reads go fully local.
@@ -132,7 +130,7 @@ Directional prior: a [public comparison](https://medium.com/@saeed.b.67/comparin
 puts local-path at 6–8× (up to 17×) over Longhorn — but that is *hostPath* vs Longhorn,
 with no NFS in the path. Our NFS hop eats part of that lead. Do not quote it as ours.
 
-### Benchmark deliverable (M3, blocking for v0.3.0)
+### Benchmark deliverable (M3, owner-gated post-v0.3.0)
 
 `test/bench/` — one script, reproducible on a 3-node cluster, results in `docs/benchmarks.md`:
 
@@ -282,8 +280,12 @@ not in a later polish milestone.
    node) and gets a `PodDisruptionBudget` + `system-cluster-critical` priorityClass.
    Draining that node stops the volume — document it plainly; do not let a drain surprise
    anyone.
-7. **NetworkPolicy sees node IPs, not pod IPs.** Mount traffic originates in host netns, so
-   a policy on the server pod must allow ingress from the node CIDR. Ship a working example.
+7. **NetworkPolicy does not provide a portable consumer identity for in-tree NFS.** Mount
+   traffic originates in host netns, while Service NAT and CNI policy ordering can expose a node
+   IP, pod-CIDR address, or another intermediate source to the server. Allowing the legitimate
+   source can also allow arbitrary pod TCP; restrictive peers can instead block legitimate
+   cross-node mounts. Treat any shipped policy as exposure reduction until an authenticated or
+   explicitly CNI-specific pre-DNAT design passes its full conformance matrix.
 
 ### Server modes (StorageClass param `mode`)
 
@@ -291,10 +293,10 @@ not in a later polish milestone.
 - `dedicated` — one ganesha Deployment + Service per PVC. Isolation, independent restart, per-volume tuning.
 - `hostpath` — no NFS, plain node-local PV with node affinity (drop-in local-path replacement for RWO).
 
-### Mount options — currently unset, and that is a gap
+### Mount options — fixed explicitly at provisioning
 
-The StorageClass ships no `mountOptions` today. Defaults must be explicit, because the
-kernel's implicit choices are not the ones we want:
+The StorageClass ships explicit `mountOptions`, because the kernel's implicit choices are
+not the ones we want:
 
 - `nfsvers=4.1` — pin it. The server is v4.1-only; letting the client negotiate leaves a
   confusing failure when it tries something else.
@@ -302,12 +304,11 @@ kernel's implicit choices are not the ones we want:
   errors and corrupt files. `hard` makes it a pause instead, which is exactly what the
   stable-fsid work in §5.3 buys us. Non-negotiable for a filesystem holding real data.
 - `noatime`, `nodiratime` — readers should not generate write traffic.
-- `nconnect=4` (kernel ≥ 5.3, including supported distro backports) — parallel TCP
-  connections, removes head-of-line blocking on cold reads. It is part of the shipped
-  NFS-class decision only on supported clients: Kubernetes does not retry a rejected mount
-  option, and `PV.spec.mountOptions` cannot be changed after provisioning. There is no
-  honest "silent fallback" once a PV exists; unsupported clients must use a StorageClass
-  without this option before provisioning.
+- `nconnect=4` (kernel ≥ 5.3, including some distro backports) — an explicit opt-in after
+  the operator verifies every eligible client. It is not in the zero-config class because
+  a portable preflight cannot infer all backports, Kubernetes does not retry a rejected
+  mount option, and `PV.spec.mountOptions` cannot be changed after provisioning. There is
+  no honest silent fallback once a PV exists.
 - `readMostly: "true"` StorageClass param → a generous `actimeo`, the §3 shared-read lever.
 
 **`PV.spec.mountOptions` is fixed at provision time.** Changing the StorageClass later does
@@ -391,10 +392,14 @@ What we do about it:
 
 - Paths are PVC UIDs (also embedded in the deterministic PV name), so they are not guessable,
   but that is obscurity, not a control.
-- **NetworkPolicy is the actual boundary.** Ship a default policy allowing 2049 only from
-  node IPs, and document per-namespace restriction.
-- `mode: dedicated` gives one server + one Service per PVC, so a policy can scope access
-  to a single volume. **This is the supported answer for untrusted multi-tenant clusters.**
+- The controller creates an exact-selector NetworkPolicy per dedicated endpoint and allows 2049
+  from discovered node InternalIPs and Node pod CIDRs because both source forms occur for kubelet
+  mounts across dataplanes. Shared endpoints have no default policy because restrictive peers
+  blocked legitimate cross-node mounts in live Calico testing. Neither state is a workload
+  authorization boundary: Service
+  source-NAT behavior is CNI-dependent and can make arbitrary pod traffic appear node-originated.
+- `mode: dedicated` gives one server + one Service per PVC, providing an independent failure
+  domain and export. It does **not** make NFS `sec=sys` safe for hostile multi-tenancy.
 - `rootSquash` defaults to **on**, with backing dirs at `0777`, which covers the common
   case. `rootSquash: "false"` is available and documented as a privilege-escalation vector
   across tenants — never make it the default.
@@ -409,7 +414,7 @@ multi-tenancy, you want a storage system with real authentication.*
 |------------------------|--------------------------------|--------------------------------------------------------------------------------------|
 | `local-rwx-controller` | Deployment (1, leader-elected) | watch PVC, provision/delete, manage server pods, create PV                           |
 | `local-rwx-server`     | Deployment per node or per PVC | nfs-ganesha v4.1 (:2049 only), hostPath backing dir, PDB + `system-cluster-critical` |
-| `local-rwx-agent`      | DaemonSet (optional)           | preflight (`mount.nfs`), free-space reporting, dir cleanup                           |
+| `local-rwx-agent`      | DaemonSet (installed by default) | preflight (`mount.nfs`), free-space reporting                                        |
 
 Images: `ghcr.io/p10node/local-rwx-controller`, `ghcr.io/p10node/local-rwx-server` — multi-arch `linux/amd64,linux/arm64`.
 
@@ -423,7 +428,7 @@ kubectl apply -f https://github.com/p10node/local-rwx/releases/latest/download/l
 helm install local-rwx oci://ghcr.io/p10node/charts/local-rwx -n local-rwx --create-namespace
 
 # 3. kustomize
-kustomize build github.com/p10node/local-rwx/deploy/kustomize?ref=v0.1.0 | kubectl apply -f -
+kustomize build github.com/p10node/local-rwx/deploy/kustomize?ref=v0.3.0 | kubectl apply -f -
 ```
 
 Then:
@@ -438,12 +443,13 @@ spec:
   resources: { requests: { storage: 10Gi } }
 ```
 
-Zero required config. Defaults: `mode=shared`, path `/var/lib/local-rwx`, `archiveOnDelete=true`.
+Zero required config. Defaults: `mode=shared`, path `/var/lib/local-rwx`,
+`archiveOnDelete=true`, `minFreeBytes=1Gi`, hard NFSv4.1 mounts.
 
 ## 8. Repo layout
 
 ```
-cmd/controller/          cmd/agent/
+cmd/controller/          # controller plus the --agent DaemonSet entry point
 internal/provisioner/    # PVC -> dir + PV
 internal/nfs/            # ganesha deploy/svc reconcile, export config
 internal/node/           # node pick, free space, affinity
@@ -452,7 +458,7 @@ deploy/manifest/         # generated all-in-one yaml
 deploy/kustomize/{base,overlays}
 charts/local-rwx/        # helm
 test/e2e/                # kind/k3d
-test/bench/              # fio matrix -> docs/benchmarks.md
+test/bench/              # added with real-cluster benchmark evidence; absent until then
 docs/                    # README, comparison, troubleshooting, tuning
 .github/workflows/       # ci, release (goreleaser + buildx + helm oci push)
 ```
@@ -467,7 +473,10 @@ Go, `sigs.k8s.io/sig-storage-lib-external-provisioner/v10` + `controller-runtime
 
 **M2 — v0.2.0**: `mode=dedicated`, node selection + affinity, preflight agent, **`mode=hostpath` + its own `WaitForFirstConsumer` StorageClass (§4, §5)**, explicit `mountOptions` defaults, server readiness probe + resource requests, idle-server GC, ownership params, quieter Ganesha image (drop the unused D-Bus/Kerberos/rpcbind noise) and documented effective capability set, Helm chart, kustomize, multi-arch release, metrics (`/metrics`: volumes, bytes, mount errors).
 
-**M3 — v0.3.0**: benchmark published (§3), capacity enforcement (`loop` / `xfsquota`), resize, tuning docs (NFS opts, ganesha cache), compatibility matrix — k3s, RKE2, Talos, kubeadm, EKS-on-metal × kube-proxy/Cilium/Calico — verifying NFS client presence *and* ClusterIP reachability from host netns.
+**M3 — v0.3.0**: shared/hostpath modes, packaging and upgrade gates, node preflight,
+free-space provisioning floor, tuning/mode docs, and a Kubernetes n-2 kind matrix. Real-hardware
+benchmarks (§3), quota-backed capacity enforcement (`loop` / `xfsquota`), resize, and the full
+distro/CNI matrix remain blocked post-v0.3; no benchmark number ships until the required hardware exists.
 
 **M4 — v0.4.0**: CSI driver (keeps in-tree path working), snapshot/backup to S3 via restic or kopia.
 
@@ -506,7 +515,8 @@ maintained item by item in `docs/risks.md`.
   ClusterIP unreachable from host, node drain behaviour.
 - `docs/security.md` — the `sec=sys` reality, NetworkPolicy examples, when to use `dedicated`.
 - `docs/runbook.md` and `docs/migration.md` — see §13.
-- `docs/benchmarks.md` — §3 numbers once measured, with the reproduction script.
+- `docs/benchmarks.md` — created only when §3 numbers are measured on real multi-node hardware,
+  together with the reproduction script. kind results are not publishable benchmarks.
 
 ## 12. Compatibility and support policy
 
@@ -589,3 +599,41 @@ Reality corrects the plan; the plan does not get to be wrong quietly.
 - **2026-09-01, v0.3 scope** — a controller `--adopt` command is not implemented. The
   migration guide documents the supported static-PV adoption/copy procedures and the
   required writer quiescence and backup; automated adoption remains post-v0.3 work.
+- **2026-09-02, v0.3 integration** — the node agent ships as `--agent` on the controller
+  binary rather than a second `cmd/agent` binary. It is installed by default so the 1 GiB
+  free-space floor can fail closed without optional hidden state. §6 and §8 corrected.
+- **2026-09-02, v0.3 evidence policy** — Gate E requires real multi-node hardware; kind
+  shares one host and cannot produce publishable cross-node latency. Benchmark and
+  quota/resize promises moved out of the v0.3 shipped list rather than fabricating evidence.
+  §3, §8, §9, and §11 corrected.
+- **2026-09-02, v0.3 source review** — mount options now flow from the StorageClass into
+  immutable PVs and unsafe soft mounts fail with a Warning; the node agent reports capacity
+  with conflict-safe patches, explicit host `/proc`, and fail-closed errors; placement enforces
+  a 1 GiB floor while preserving scheduler-selected tainted nodes. Each defect has regression
+  coverage, and the optional alert rules cover low, failed, and missing reports.
+- **2026-09-02, v0.3 release integration** — `charts/local-rwx/Chart.yaml` is the release
+  version source for generated and Helm-default image tags. Generation rejects chart
+  version/appVersion drift, and release CI rejects mismatched Git tags before publishing.
+- **2026-09-02, v0.3 server image** — the pinned Debian Ganesha build unconditionally starts
+  optional D-Bus, rpcbind, and callback-GSS initialization. The image now runs its already
+  compiled integration attempts but filters only their exact verified failure messages; it
+  does not run D-Bus/rpcbind daemons or expose port 111. A FIFO preserves Ganesha as PID 1
+  and retains all other warnings. Live image smoke and Gate D inspect real startup logs.
+- **2026-09-02, Gate D security evidence** — Calico v3.31.6 on three-node kind enforced the
+  dedicated server policy selector, but an outsider pod could still reach the Service
+  ClusterIP on TCP/2049 for more than 60 seconds because the policy must allow node-originated
+  kubelet mounts and Service dataplane source rewriting can present pod traffic as node traffic.
+  Dedicated mode is therefore an independent endpoint/failure domain, not a portable
+  multi-tenant authorization boundary.
+- **2026-09-02, dedicated mode descoped from v0.3.0** — a second Gate D run reproduced the
+  opposite failure too: after moving NetworkPolicy creation ahead of the Deployment and adding
+  node InternalIP and pod-CIDR peers, the *authorized* consumer failed to become Ready. Both
+  failure directions are placement- and dataplane-dependent, so no portable guarantee exists.
+  Rather than ship an isolation claim the architecture cannot keep, `mode: dedicated` leaves the
+  supported v0.3.0 surface: the controller refuses it unless started with `--enable-dedicated`
+  (Helm `controller.enableDedicated`, default `false`), the e2e suite asserts that refusal by
+  default, and the isolation suite becomes opt-in and non-gating behind
+  `LOCAL_RWX_E2E_DEDICATED=1`. Existing dedicated volumes are still deleted and cleaned up with
+  the flag off. Gate D no longer blocks the release; a supported dedicated mode needs an
+  authenticated per-volume path or an explicitly CNI-specific pre-DNAT backend with its own
+  conformance matrix, and is deferred past v0.3.0.

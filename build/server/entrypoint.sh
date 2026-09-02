@@ -36,4 +36,23 @@ esac
 sed -e "s/{{FSID}}/${fsid}/g" -e "s/{{SQUASH}}/${squash}/g" \
   /etc/ganesha/ganesha.conf.template > /run/ganesha/ganesha.conf
 
-exec /usr/bin/ganesha.nfsd -F -L STDOUT -f /run/ganesha/ganesha.conf
+# Debian's Ganesha 4.3 build attempts optional D-Bus, rpcbind, and callback GSS
+# integration even for a TCP-only NFSv4.1 sec=sys export. Filter only the exact
+# verified failures rather than running unused daemons or lowering whole-component
+# log levels. A FIFO keeps Ganesha as PID 1, preserving its signals and exit code.
+log_pipe=/run/ganesha/stdout
+mkfifo "$log_pipe"
+sed -u \
+  -e '/dbus_bus_get failed (/d' \
+  -e '/dbus_connection_register_object_path called with no DBUS connection/d' \
+  -e '/DBUS not initialized, service thread exiting/d' \
+  -e '/getclnthandle: RPC: Unknown host/d' \
+  -e '/svc_rqst_hook_events: .* direction in hook failed (/d' \
+  -e '/Cannot register NFS V4 on TCP/d' \
+  -e '/Cannot acquire credentials for principal nfs/d' \
+  -e '/Configuration file does not specify default realm while getting default realm name/d' \
+  -e '/gssd_refresh_krb5_machine_credential: no usable keytab entry found/d' \
+  -e '/gssd_refresh_krb5_machine_credential failed (/d' \
+  < "$log_pipe" &
+
+exec /usr/bin/ganesha.nfsd -F -L STDOUT -f /run/ganesha/ganesha.conf > "$log_pipe" 2>&1

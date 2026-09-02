@@ -1,9 +1,8 @@
 controller:
   image:
     repository: ghcr.io/p10node/local-rwx-controller
-    # Kept equal to the current generated manifest; the integration version bump
-    # updates both sources atomically so the default renders cannot drift.
-    tag: v0.1.0
+    # Empty uses v<Chart.appVersion>.
+    tag: ""
   nodeSelector: {}
   resources:
     requests:
@@ -11,26 +10,43 @@ controller:
       memory: 32Mi
     limits:
       memory: 128Mi
+  sharedServerGC:
+    grace: 10m
+    interval: 1m
+  # Dedicated mode is experimental and off by default. Its per-volume
+  # NetworkPolicy is exposure reduction, not portable pod authorization: after
+  # Service NAT a standard policy cannot distinguish an authorized kernel NFS
+  # mount from arbitrary pod TCP, and the result varies by CNI and placement.
+  # Enabling it is not covered by release acceptance. Existing dedicated volumes
+  # are always deleted and cleaned up correctly even while this stays false.
+  enableDedicated: false
 
 server:
   image:
     repository: ghcr.io/p10node/local-rwx-server
-    tag: v0.1.0
+    tag: ""
 
 storageClass:
+  # shared or hostpath. dedicated additionally requires controller.enableDedicated.
   mode: shared
   path: /var/lib/local-rwx
   archiveOnDelete: true
   rootSquash: true
+  dirMode: "0777"
+  uid: ""
+  gid: ""
+  minFreeBytes: 1Gi
+  mountOptions: [nfsvers=4.1, hard, noatime, nodiratime]
   # Pin provisioning to one existing Kubernetes node. Empty uses automatic selection.
   nodeName: ""
+
+hostpathStorageClass:
+  enabled: true
+
+agent:
+  enabled: true
 
 # Ganesha requires hostPath and two added capabilities. This PSA enforcement
 # level permits the pod while its container remains explicitly non-privileged.
 podSecurity:
   enforce: privileged
-
-# NFS mounts originate from node addresses. The zero-config policy allows
-# TCP/2049 from all node CIDRs; disable only when supplying an equivalent policy.
-networkPolicy:
-  enabled: true

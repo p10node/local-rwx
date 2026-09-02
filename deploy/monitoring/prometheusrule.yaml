@@ -1,0 +1,35 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: local-rwx
+  namespace: local-rwx-system
+  labels:
+    app.kubernetes.io/part-of: local-rwx
+spec:
+  groups:
+  - name: local-rwx.capacity
+    rules:
+    - alert: LocalRWXNodeFreeSpaceLow
+      expr: local_rwx_agent_free_bytes < 1073741824
+      for: 10m
+      labels:
+        severity: warning
+      annotations:
+        summary: local-rwx free space is below the default provisioning floor on {{ $labels.node }}
+        description: Free space has remained below 1 GiB. Free disk space or increase capacity before new PVCs can provision on this node.
+    - alert: LocalRWXNFSClientPreflightFailed
+      expr: local_rwx_agent_nfs_preflight_ok == 0
+      for: 5m
+      labels:
+        severity: warning
+      annotations:
+        summary: local-rwx NFS client preflight failed on {{ $labels.node }}
+        description: Install mount.nfs and enable NFSv4 client support before provisioning NFS-backed PVCs on this node.
+    - alert: LocalRWXAgentFreeSpaceMetricMissing
+      expr: kube_node_info unless on(node) local_rwx_agent_free_bytes
+      for: 10m
+      labels:
+        severity: warning
+      annotations:
+        summary: local-rwx agent free-space metric is missing for {{ $labels.node }}
+        description: This optional rule requires kube-state-metrics. Restore the local-rwx agent before provisioning; missing capacity reports are rejected fail-closed.
