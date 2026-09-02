@@ -779,3 +779,102 @@ Two things about the harness itself came out of this run:
 
 Numbers from this cluster are development observations on disqualified hardware. They are not
 published, not quoted, and not benchmark results.
+
+### Real-cluster lifecycle checks — 2026-09-03
+
+Run against the same k3s cluster after the two preflight fixes were rebuilt and imported.
+
+**Ganesha's capability profile is not kind-specific.** `docs/security.md` warns that the
+containerd baseline is runtime-specific and must be re-verified elsewhere. On k3s's
+containerd 2.3.4 the masks are identical to the ones the kind e2e asserts, and startup is
+clean:
+
+```text
+CapBnd: 00000000a90425ff
+CapEff: 00000000a80425ff        (SYS_RESOURCE dropped post-init, no SYS_ADMIN)
+runtime: containerd://2.3.4-k3s1.36
+D-Bus / Kerberos / rpcbind noise lines: 0
+rpcbind port 111 listener: none
+```
+
+**Archive-on-delete.** Deleting the PVC moved the data instead of removing it, and the
+archive still contained the line written after the server restart:
+
+```text
+/var/lib/local-rwx/archived-lrwx-test-shared-20260902T231829Z
+content=k3s-cross-node-1788389923 recovered
+original_gone=yes
+```
+
+**Endpoint protection and `--recover`, on real hardware.** Deleting the load-bearing Service
+was held by its finalizer with UID and ClusterIP unchanged. After forcibly removing the
+protection, ordinary provisioning refused to paper over it:
+
+```text
+Warning  ServerUnavailable  cannot validate immutable NFS endpoint on node s5-rwx-2: NFS Service
+                            local-rwx-s5-rwx-2 is missing while existing PVs still reference
+                            ClusterIP 10.43.138.2; run the controller once with --recover before
+                            provisioning another PVC
+```
+
+`--recover` then restored it, and this is the path that crash-looped earlier in the session:
+
+```text
+controller restarts        0
+recovered_ip               10.43.138.2   (matches the address recorded on the PVs)
+blocked PVC                Bound
+server pod age             ~30 min, unchanged by recovery
+server ReplicaSets         1             (a Recreate rollout would have added one)
+pod template annotations   node, path, root-squash only — no provisioning-since
+```
+
+Both fixes are confirmed on a real cluster: the controller survives recovery, and recovery no
+longer restarts a healthy server.
+
+**Metrics.** The controller serves 39 `local_rwx_*` series plus the provisioner's own on
+`:8080`, and the agent serves `local_rwx_agent_free_bytes` and
+`local_rwx_agent_nfs_preflight_ok` on `:8082`. An earlier probe of the controller returned
+nothing; that was the probe pod being rejected by the `restricted` Pod Security label on
+`local-rwx-system`, not a missing endpoint.
+
+**Idle-server GC was not re-run here.** It is pure API-object logic with no host or kernel
+dependency, and the kind e2e exercises both directions of it on every run.
+
+### Benchmark harness, first successful run — 2026-09-03
+
+```sh
+KUBECONFIG=... LOCAL_RWX_BENCH_CONTEXT=k3s-rwx ./test/bench/run.sh --smoke
+```
+
+Raw log: `.tmp/k3s/bench-smoke2.log`, results `.tmp/bench-k3s2/`. After removing the invalid
+`--latency_percentiles=1` flag the harness completed the whole smoke matrix:
+
+```text
+fio failures      0        (every previous run: every job failed, every JSON 0 bytes)
+result rows       60
+measured          hostpath/local, local-path/local, local-rwx-shared/local, local-rwx-shared/remote
+verdict           hardware NOT qualified — results will not be publishable
+outcome           BENCH_COMPLETE_UNPUBLISHED; docs/benchmarks.csv not created, docs/ unchanged
+```
+
+This is the first time the Gate E harness has measured anything, and it correctly refused to
+publish. The numbers are development observations on disqualified hardware and appear nowhere
+outside `.tmp/`.
+
+### Release state — 2026-09-03, after real-hardware testing
+
+| Gate | State                                                                                      |
+|------|----------------------------------------------------------------------------------------------|
+| A    | PASS (W0, historical)                                                                      |
+| B    | PASS (W1, historical)                                                                      |
+| C    | PASS — four packaging scenarios on this candidate, incl. the v0.1.0 to v0.3.0 upgrade       |
+| D    | descoped — dedicated mode left the supported surface; refusal asserted by e2e               |
+| E    | PASS as a claim gate — no benchmark published, and the refusal is now measured, not argued  |
+
+The k3s row of `PLAN.md` §12's distribution matrix has recorded evidence for the first time.
+Every other row stays open.
+
+Still not a test but a decision: the project name remains provisional and fixes the module
+path, both image names, both StorageClass names, and the API group.
+
+No commit beyond the local branch, and no tag, image, chart, or release has been published.
