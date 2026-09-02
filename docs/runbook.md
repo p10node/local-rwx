@@ -221,13 +221,19 @@ fails closed. No CI runner can produce these numbers: kind shares one host, so
 its cross-node latency is fiction. The owner measures on real hardware and
 commits the evidence.
 
-Create `docs/benchmarks.md` with four machine-checked lines:
+`make bench` measures the cluster in the current kube context and writes those
+files itself, refusing to publish unless every node shows a non-rotational NVMe
+device, steal time at or below 1%, inter-node round trips at or above 0.03ms,
+and the Longhorn comparison rows were measured. `make bench-smoke` checks the
+harness without publishing. See `test/bench/README.md`.
+
+The generated `docs/benchmarks.md` carries four machine-checked lines:
 
 ```text
 GATE_E_HARDWARE: 3 physical nodes, Ryzen 7 5800X, NVMe, 10GbE
 GATE_E_RESULTS: docs/benchmarks.csv
 GATE_E_RESULTS_SHA256: <sha256 of docs/benchmarks.csv>
-GATE_E_REPRODUCE: hack/benchmark.sh
+GATE_E_REPRODUCE: test/bench/run.sh
 ```
 
 The guard refuses the release unless all of these hold:

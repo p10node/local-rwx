@@ -23,7 +23,7 @@ func runGuard(t *testing.T, tree string) (string, bool) {
 
 // writeEvidenceTree lays out a complete, passing Gate E evidence tree, then
 // applies edits to the evidence file so one invariant at a time can be broken.
-func writeEvidenceTree(t *testing.T, hardware string, mutate func(tree string, fields map[string]string)) string {
+func writeEvidenceTree(t *testing.T, hardware string, mutate func(t *testing.T, tree string, fields map[string]string)) string {
 	t.Helper()
 	tree := t.TempDir()
 	for _, dir := range []string{"docs", "hack"} {
@@ -45,7 +45,7 @@ func writeEvidenceTree(t *testing.T, hardware string, mutate func(tree string, f
 		"GATE_E_REPRODUCE":      "hack/benchmark.sh",
 	}
 	if mutate != nil {
-		mutate(tree, fields)
+		mutate(t, tree, fields)
 	}
 	body := "# Benchmarks\n\n"
 	for _, key := range []string{"GATE_E_HARDWARE", "GATE_E_RESULTS", "GATE_E_RESULTS_SHA256", "GATE_E_REPRODUCE"} {
@@ -104,21 +104,39 @@ func TestGateEGuardRejectsUnmeasuredOrUnderpoweredHardware(t *testing.T) {
 
 func TestGateEGuardRejectsBrokenEvidenceReferences(t *testing.T) {
 	good := "3 physical nodes, Ryzen 7 5800X, NVMe, 10GbE"
-	cases := map[string]func(tree string, fields map[string]string){
-		"missing results file":     func(tree string, _ map[string]string) { os.Remove(filepath.Join(tree, "docs/benchmarks.csv")) },
-		"missing reproduce script": func(tree string, _ map[string]string) { os.Remove(filepath.Join(tree, "hack/benchmark.sh")) },
-		"reproduce not executable": func(tree string, _ map[string]string) {
-			os.Chmod(filepath.Join(tree, "hack/benchmark.sh"), 0o644)
+	// A mutator that silently failed would leave the evidence intact and turn a
+	// refusal test into a pass, so each one asserts its own edit landed.
+	cases := map[string]func(t *testing.T, tree string, fields map[string]string){
+		"missing results file": func(t *testing.T, tree string, _ map[string]string) {
+			if err := os.Remove(filepath.Join(tree, "docs/benchmarks.csv")); err != nil {
+				t.Fatal(err)
+			}
 		},
-		"checksum does not match": func(_ string, fields map[string]string) {
+		"missing reproduce script": func(t *testing.T, tree string, _ map[string]string) {
+			if err := os.Remove(filepath.Join(tree, "hack/benchmark.sh")); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"reproduce not executable": func(t *testing.T, tree string, _ map[string]string) {
+			if err := os.Chmod(filepath.Join(tree, "hack/benchmark.sh"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"checksum does not match": func(_ *testing.T, _ string, fields map[string]string) {
 			fields["GATE_E_RESULTS_SHA256"] = strings.Repeat("0", 64)
 		},
-		"results escape the tree": func(_ string, fields map[string]string) {
+		"results escape the tree": func(_ *testing.T, _ string, fields map[string]string) {
 			fields["GATE_E_RESULTS"] = "../../../etc/hosts"
 		},
-		"absolute results path": func(_ string, fields map[string]string) { fields["GATE_E_RESULTS"] = "/etc/hosts" },
-		"no reproduce line":     func(_ string, fields map[string]string) { delete(fields, "GATE_E_REPRODUCE") },
-		"no checksum line":      func(_ string, fields map[string]string) { delete(fields, "GATE_E_RESULTS_SHA256") },
+		"absolute results path": func(_ *testing.T, _ string, fields map[string]string) {
+			fields["GATE_E_RESULTS"] = "/etc/hosts"
+		},
+		"no reproduce line": func(_ *testing.T, _ string, fields map[string]string) {
+			delete(fields, "GATE_E_REPRODUCE")
+		},
+		"no checksum line": func(_ *testing.T, _ string, fields map[string]string) {
+			delete(fields, "GATE_E_RESULTS_SHA256")
+		},
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {

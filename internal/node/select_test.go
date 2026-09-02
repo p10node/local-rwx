@@ -46,13 +46,19 @@ func TestSelectFallsBackToLeastUsedSchedulableReadyNode(t *testing.T) {
 }
 
 func TestSelectUsesReportedFreeSpaceToBreakEqualVolumeCounts(t *testing.T) {
+	// The Node objects carry the opposite ranking on purpose: only the agent's
+	// lease report may decide placement, and the agent cannot write Nodes.
 	low := readyNode("low", nil)
-	low.Annotations[FreeBytesAnnotation] = "2147483648"
+	low.Annotations[FreeBytesAnnotation] = "4294967296"
 	high := readyNode("high", nil)
-	high.Annotations[FreeBytesAnnotation] = "4294967296"
-	got, err := Select([]corev1.Node{low, high}, reportsOf([]corev1.Node{low, high}), &corev1.PersistentVolumeClaim{}, nil, map[string]int{"low": 1, "high": 1})
+	high.Annotations[FreeBytesAnnotation] = "2147483648"
+	reports := map[string]map[string]string{
+		"low":  freeSpaceAnnotations(2147483648, time.Now(), "/var/lib/local-rwx"),
+		"high": freeSpaceAnnotations(4294967296, time.Now(), "/var/lib/local-rwx"),
+	}
+	got, err := Select([]corev1.Node{low, high}, reports, &corev1.PersistentVolumeClaim{}, nil, map[string]int{"low": 1, "high": 1})
 	if err != nil || got.Name != "high" {
-		t.Fatalf("Select(, reportsOf()) = %v, %v; want node with more reported free space", got.Name, err)
+		t.Fatalf("Select() = %v, %v; want the node whose lease reports more free space", got.Name, err)
 	}
 }
 

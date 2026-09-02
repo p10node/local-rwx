@@ -127,11 +127,14 @@ func Select(nodes []corev1.Node, reports map[string]map[string]string, pvc *core
 		}
 		return corev1.Node{}, fmt.Errorf("no schedulable Ready storage node exists; make a node Ready and schedulable or label one %s=true", StorageLabel)
 	}
+	// The tie-break reads the agent's lease report, never the Node object: the
+	// agent has no permission to write Nodes, so a free-bytes annotation found
+	// there was written by something else and must not steer placement.
 	sort.Slice(eligible, func(i, j int) bool {
 		left, right := volumesByNode[eligible[i].Name], volumesByNode[eligible[j].Name]
 		if left == right {
-			leftFree, _ := strconv.ParseUint(eligible[i].Annotations[FreeBytesAnnotation], 10, 64)
-			rightFree, _ := strconv.ParseUint(eligible[j].Annotations[FreeBytesAnnotation], 10, 64)
+			leftFree, _ := strconv.ParseUint(reports[eligible[i].Name][FreeBytesAnnotation], 10, 64)
+			rightFree, _ := strconv.ParseUint(reports[eligible[j].Name][FreeBytesAnnotation], 10, 64)
 			if leftFree != rightFree {
 				return leftFree > rightFree
 			}

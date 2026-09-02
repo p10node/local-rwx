@@ -14,7 +14,7 @@
   - `kind version` → `kind v0.33.0 go1.27.0 darwin/arm64`
   - `kubectl version --client` → `Client Version: v1.36.1`; `Kustomize Version: v5.8.1`
   - `helm version` → `v4.2.4` (`GoVersion: go1.26.5`, `KubeClientVersion: v1.36`)
-  - `go version` → `go1.26.4 darwin/arm64`
+  - `go version` → `go1.27.1 darwin/arm64`
 - [x] Gate A — W0 merged; 5/5 required checks passed after merge; final W5 APPROVED
 - [x] Gate B — W1 controller MVP merged; merged-main static, multi-arch, and kind e2e passed; final W5 APPROVED
 - [x] Gate C — re-run on the current candidate after the descope and the four W5 fixes; all four
@@ -369,12 +369,104 @@ runner and no kind cluster can produce, and the owner has not provided authorize
 `hack/gate-e-guard.sh` runs first in the tag workflow and refuses today, so a tag cannot publish
 around it. Everything else on the current candidate is green:
 
-| Gate | State |
-|---|---|
-| A | PASS (W0, historical) |
-| B | PASS (W1, historical) |
-| C | PASS — re-run on this candidate, four scenarios incl. v0.1.0 to v0.3.0 upgrade |
-| D | descoped — dedicated mode left the supported surface; refusal asserted by e2e |
-| E | BLOCKED — owner hardware required |
+| Gate | State                                                                          |
+|------|--------------------------------------------------------------------------------|
+| A    | PASS (W0, historical)                                                          |
+| B    | PASS (W1, historical)                                                          |
+| C    | PASS — re-run on this candidate, four scenarios incl. v0.1.0 to v0.3.0 upgrade |
+| D    | descoped — dedicated mode left the supported surface; refusal asserted by e2e  |
+| E    | BLOCKED — owner hardware required                                              |
 
 No commit beyond the local branch, and no tag, image, chart, or release has been published.
+
+**Superseded by the 2026-09-03 rescan below.** Source changed after this table was written,
+so the Gate C row and the lifecycle e2e are stale evidence again, and the `golangci-lint`
+claim in the 2026-09-02 non-cluster verification was wrong when it was made.
+
+### Full source rescan — 2026-09-03
+
+Every source file was read against `PLAN.md` without trusting this file. One recorded green
+gate was false, four code defects were found, and four documents disagreed with the code.
+
+#### A recorded green check was red
+
+`golangci-lint run ./...` was recorded as `PASS (0 issues)` in the 2026-09-02 non-cluster
+verification. On the committed candidate it exits `1` with four `errcheck` findings, three in
+`test/packaging/gate_e_guard_test.go` and one in `test/packaging/manifest_equivalence_test.go`.
+There is no `.golangci.yml`, so CI's `lint-and-unit` job would have failed on any push. The
+three in the guard test were unchecked `os.Remove`/`os.Chmod` calls inside the mutators that
+break one Gate E invariant per subtest: a mutator whose edit silently failed would have left
+complete evidence in place and turned a refusal test into a pass. Each mutator now takes its
+subtest's `*testing.T` and asserts its own edit landed. Lint is clean, verified with the
+`go.mod` toolchain the CI job pins.
+
+#### Code defects, each with a regression lock
+
+1. **Node selection ignored its own free-space telemetry.** `internal/node.Select` broke ties
+   between equal-volume nodes by reading `local-rwx.p10node.io/free-bytes` from the **Node
+   object**, which the agent stopped writing when telemetry moved to a namespaced Lease. In
+   production both sides parsed empty and every tie fell through to alphabetical order, so
+   `PLAN.md` §5's "least-used node by volume count **and free space**" was silently half
+   implemented — and an annotation written by anything else could still steer placement, which
+   is exactly what `TestSelectIgnoresFreeSpaceAnnotationsOnTheNodeObject` says must not happen.
+   The tie-break reads the lease report now.
+   `TestSelectUsesReportedFreeSpaceToBreakEqualVolumeCounts` puts the **opposite** ranking on
+   the Node objects, so reverting the fix fails the test.
+2. **A dead Go copy of the server's export identity.** `internal/nfs` exported
+   `LoadOrCreateSharedFSID` and `RenderConfig`, called by nothing but their own tests. The
+   shipped implementations are `build/server/entrypoint.sh` and `build/server/ganesha.conf`, and
+   the Go copies had already drifted from them (`RenderConfig` emits no `EXPORT_DEFAULTS`,
+   `CLIENT`, or `LOG` block). Two tests therefore proved properties of code that never runs, on
+   the single most `ESTALE`-sensitive value in the project. Both functions are deleted;
+   `TestShippedGaneshaTemplateIsOneNFSv41ExportWithPersistentRecovery` and
+   `TestServerEntrypointKeepsTheSharedExportFSIDStableAcrossRestarts` now read the files the
+   image is built from, and the live behaviour stays covered by the Gate C upgrade scenario,
+   which asserts the on-disk fsid is unchanged across a server image replacement.
+3. **Directory-operation Jobs tolerated no taint.** They set `spec.nodeName` to the recorded
+   data node, which bypasses `NoSchedule` but not `NoExecute` eviction. `Select` deliberately
+   accepts a scheduler-selected tainted node for `hostpath` volumes — the consumer already
+   proved it tolerates that node — so a `hostpath` PVC on a tainted node, or any transient
+   `NoExecute` taint, could get its `mkdir` or archive evicted while a PVC operation waited on
+   it. The Job pod now carries one unconditional `Exists` toleration, locked by
+   `TestDirectoryJobReachesTheDataNodeThroughAnyTaint`.
+4. **The controller Role granted `leases` twice**, read-only and then in full. Deduplicated in
+   `deploy/generate/main.go` and `charts/local-rwx/files/install.tpl` together, so manifest,
+   Kustomize base, and Helm equivalence still hold.
+
+#### Plan and documentation corrected
+
+- `PLAN.md` §1 advertised **ROX**. Dynamic provisioning always creates an empty directory, so a
+  claim whose only access mode is read-only can never receive data: offering it would provision
+  an unusable volume. §1 now says RWX/RWO, §3's `ro` lever is tied to adoption of existing data,
+  and §14 records why.
+- `docs/risks.md` still said "Gate D and release remain blocked", contradicting the 2026-09-02
+  descope decision in the same repository.
+- `docs/runbook.md` told the owner to point `GATE_E_REPRODUCE` at `hack/benchmark.sh`, which
+  does not exist; the harness is `test/bench/run.sh`, and the section now says `make bench`
+  generates the evidence and what it refuses.
+- `docs/modes.md` told operators to set a Helm value `agent.storagePath`, which the chart does
+  not define. `storageClass.path` is the single source for the StorageClass parameter, the
+  agent's `--agent-storage-path`, and its host mount.
+
+#### Static verification after the fixes
+
+```text
+gofmt -l $(git ls-files '*.go')   clean
+go vet ./...                      PASS
+go test ./... -count=1            PASS
+golangci-lint run ./...           PASS (0 issues, go1.26.4 toolchain as pinned by CI)
+make generate (twice)             deterministic, byte-identical
+make build                        PASS
+bash -n / sh -n on every script   PASS
+git diff --check                  clean
+```
+
+#### Gate state after the rescan
+
+| Gate | State                                                                                       |
+|------|---------------------------------------------------------------------------------------------|
+| A    | PASS (W0, historical)                                                                       |
+| B    | PASS (W1, historical)                                                                       |
+| C    | STALE — source changed; re-run required on this candidate                                   |
+| D    | descoped — dedicated mode left the supported surface; refusal asserted by e2e                |
+| E    | BLOCKED — hardware offered by the owner is not reachable yet (sshd is not listening on it)  |

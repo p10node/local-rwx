@@ -129,8 +129,9 @@ func assertFixtureMatchesHistoricalCommit(t *testing.T, root string) {
 
 func gitBlobID(contents []byte) string {
 	digest := sha1.New()
-	fmt.Fprintf(digest, "blob %d%c", len(contents), 0)
-	digest.Write(contents)
+	// hash.Hash never reports a write error.
+	_, _ = fmt.Fprintf(digest, "blob %d%c", len(contents), 0)
+	_, _ = digest.Write(contents)
 	return fmt.Sprintf("%x", digest.Sum(nil))
 }
 

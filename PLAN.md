@@ -21,7 +21,7 @@ Longhorn — this project will not pretend to cover it.
 | Data lives on    | 1 node                 | **1 node**                    | N nodes (replicas)            |
 | Consumers on     | 1 node                 | **any node**                  | any node                      |
 | Data path        | hostPath               | local disk + NFSv4            | distributed block + replicas  |
-| Access modes     | RWO                    | **RWX / RWO / ROX**           | RWX (via share-manager) / RWO |
+| Access modes     | RWO                    | **RWX / RWO**                 | RWX (via share-manager) / RWO |
 | HA / replication | no                     | no (phase 2: async mirror)    | yes (sync replicas)           |
 | Components       | 1 DaemonSet            | 1 controller + N server pods  | 10+ pods, engine, manager, UI |
 | Install          | 1 manifest             | **1 manifest**                | Helm + prereqs                |
@@ -108,7 +108,8 @@ For the read-many case, most requests should never reach the server. Potential c
 
 - `nconnect=4..8` — operator opt-in only after every eligible kernel is verified; it is not a v0.3 zero-config default because mount options are immutable.
 - `actimeo` / `acregmin|acregmax` — attribute-cache tuning remains post-v0.3; no `readMostly` parameter ships yet.
-- `ro` mounts for ROX consumers — lets the client cache far more aggressively.
+- `ro` mounts for read-only consumers — lets the client cache far more aggressively. Needs
+  a second claim over data another PVC owns, so it arrives with adoption, not before it.
 - `noatime`, `nodiratime` — kill pointless write traffic from readers.
 - NFSv4.1+ **delegations** — server hands the client authority, repeat reads go fully local.
 - Optional `fsc` + `cachefilesd` — on-disk client cache on the consumer node. Cold-read
@@ -134,7 +135,7 @@ with no NFS in the path. Our NFS hop eats part of that lead. Do not quote it as 
 
 `test/bench/` — one script, reproducible on a 3-node cluster, results in `docs/benchmarks.md`:
 
-- **Tools**: `fio` (4k randread / randwrite / seqread, iodepth 1 and 32, `--latency_percentiles`),
+- **Tools**: `fio` (4k randread / randwrite / seqread, concurrency 1 and 32, `--latency_percentiles`),
   plus a small-file metadata test (`git clone` of a fixed repo, `ls -R` over 100k files).
 - **Matrix**: local-path (RWO floor) · local-rwx `shared` · local-rwx `dedicated` ·
   Longhorn RWX (3 replicas) · Longhorn RWX (1 replica, isolates NFS from replication) ·
@@ -144,6 +145,11 @@ with no NFS in the path. Our NFS hop eats part of that lead. Do not quote it as 
   credibility comes from showing where we *don't* win.
 - Cold-cache discipline: `echo 3 > /proc/sys/vm/drop_caches` between runs, on both sides.
 - Re-run in CI on every minor release so the numbers cannot rot.
+
+IO is buffered rather than `O_DIRECT`, because the client page cache is the thing under
+test and `O_DIRECT` would erase the cache-hit row this section is built around. Buffered IO
+makes an async queue depth meaningless, so concurrency is parallel jobs (`--numjobs`), not
+`--iodepth`. The number of concurrent readers is preserved; the mechanism is not.
 
 ## 4. Who this is for — replicate at exactly one layer
 
@@ -458,7 +464,8 @@ deploy/manifest/         # generated all-in-one yaml
 deploy/kustomize/{base,overlays}
 charts/local-rwx/        # helm
 test/e2e/                # kind/k3d
-test/bench/              # added with real-cluster benchmark evidence; absent until then
+test/bench/              # harness ships ahead of the evidence; it refuses to publish
+                         # docs/benchmarks.md until the hardware qualifies
 docs/                    # README, comparison, troubleshooting, tuning
 .github/workflows/       # ci, release (goreleaser + buildx + helm oci push)
 ```
@@ -602,6 +609,14 @@ Reality corrects the plan; the plan does not get to be wrong quietly.
 - **2026-09-02, v0.3 integration** — the node agent ships as `--agent` on the controller
   binary rather than a second `cmd/agent` binary. It is installed by default so the 1 GiB
   free-space floor can fail closed without optional hidden state. §6 and §8 corrected.
+- **2026-09-02, benchmark harness ahead of evidence** — `test/bench/` now exists even though
+  no numbers do. §11 previously said the directory was absent until real evidence arrived, but
+  the harness is not evidence: it refuses to write `docs/benchmarks.md` unless every node shows
+  a non-rotational NVMe device, steal time at or below 1%, and inter-node round trips above
+  0.03ms, and unless the Longhorn rows were measured. §3's tooling line changed from "iodepth 1
+  and 32" to concurrency 1 and 32: the harness measures buffered IO because the client page
+  cache is what §3 is about, and an async queue depth means nothing for buffered IO, so
+  concurrency is `--numjobs`. The number of concurrent readers is unchanged.
 - **2026-09-02, v0.3 evidence policy** — Gate E requires real multi-node hardware; kind
   shares one host and cannot produce publishable cross-node latency. Benchmark and
   quota/resize promises moved out of the v0.3 shipped list rather than fabricating evidence.
@@ -637,3 +652,19 @@ Reality corrects the plan; the plan does not get to be wrong quietly.
   the flag off. Gate D no longer blocks the release; a supported dedicated mode needs an
   authenticated per-volume path or an explicitly CNI-specific pre-DNAT backend with its own
   conformance matrix, and is deferred past v0.3.0.
+- **2026-09-03, v0.3 source rescan** — four defects found by reading every file against this
+  plan, each fixed with a regression lock. (1) Node selection broke its own free-space
+  tie-break: it read `free-bytes` from the Node object, which the agent stopped writing when
+  telemetry moved to a namespaced Lease, so equal-volume nodes always tied on name and an
+  annotation written by anything else could steer placement. It reads the lease report now.
+  (2) `internal/nfs` carried an unused Go copy of the shared-export FSID generator and the
+  Ganesha config renderer; the shipped versions are in `build/server/`, the copies had already
+  drifted from them, and their tests measured the copies. Deleted, with the tests retargeted at
+  the files the image is built from. (3) Directory-operation Jobs pin `nodeName` but tolerated
+  no taint, so a `hostpath` volume following a scheduler-selected tainted node, or any transient
+  NoExecute taint, could evict the mkdir or archive a PVC operation was waiting on. (4) The
+  controller Role granted `leases` twice.
+- **2026-09-03, access modes corrected** — §1 claimed ROX. Dynamic provisioning always creates
+  an empty directory, so a claim whose only access mode is read-only can never receive data;
+  offering it would provision an unusable volume rather than deliver a feature. ROX becomes
+  meaningful together with adoption of existing data, which is post-v0.3. §1 and §3 corrected.
