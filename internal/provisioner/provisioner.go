@@ -56,15 +56,26 @@ type modeDirectoryManager interface {
 }
 
 type Provisioner struct {
-	client      kubernetes.Interface
-	servers     ServerEnsurer
-	directories DirectoryManager
-	recorder    record.EventRecorder
-	now         func() time.Time
+	client           kubernetes.Interface
+	servers          ServerEnsurer
+	directories      DirectoryManager
+	recorder         record.EventRecorder
+	now              func() time.Time
+	dedicatedEnabled bool
 }
 
 func New(client kubernetes.Interface, servers ServerEnsurer, directories DirectoryManager, recorder record.EventRecorder) *Provisioner {
 	return &Provisioner{client: client, servers: servers, directories: directories, recorder: recorder, now: time.Now}
+}
+
+// EnableDedicated opts this controller into provisioning dedicated-mode volumes.
+// Dedicated mode is experimental: standard NetworkPolicy around an in-tree NFS
+// ClusterIP cannot portably distinguish an authorized kernel mount from arbitrary
+// pod TCP after Service NAT, so per-volume network isolation is not guaranteed.
+// Deletion and cleanup of existing dedicated volumes stay available regardless,
+// so disabling the flag never strands a provisioned volume.
+func (p *Provisioner) EnableDedicated() {
+	p.dedicatedEnabled = true
 }
 
 func (p *Provisioner) InitializeMetrics(ctx context.Context) error {
@@ -160,6 +171,9 @@ func (p *Provisioner) Provision(ctx context.Context, options ext.ProvisionOption
 			}
 		}
 	case "dedicated":
+		if !p.dedicatedEnabled {
+			return p.provisionFailure(options.PVC, "ModeNotEnabled", fmt.Errorf("dedicated mode is experimental and disabled in this release because its per-volume network isolation is not portable; use a StorageClass with mode: shared, or start the controller with --enable-dedicated to accept that limitation"))
+		}
 		dedicated, ok := p.servers.(dedicatedServerEnsurer)
 		if !ok {
 			return p.provisionFailure(options.PVC, "ServerUnavailable", fmt.Errorf("controller does not support dedicated servers; upgrade local-rwx and retry"))

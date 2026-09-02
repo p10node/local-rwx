@@ -4,7 +4,7 @@
 
 local-rwx v0.3.0 uses NFS `sec=sys`. The server trusts numeric UID and GID values supplied by clients; it does not authenticate workloads. A workload that can reach TCP 2049 and learns another export path may impersonate file ownership. PVC UID-based paths reduce accidental discovery but are not authorization.
 
-Use every NFS mode only in a trusted cluster. Kerberos is out of scope. Dedicated mode ships with one server and an exact-selector NetworkPolicy per volume that permits discovered node InternalIPs and Node pod CIDRs, but this is not workload authentication. Service source-NAT and NetworkPolicy ordering are CNI-dependent and can either make arbitrary pod traffic appear allowed or block a legitimate cross-node kernel mount.
+Use every NFS mode only in a trusted cluster. Kerberos is out of scope. Dedicated mode is experimental, disabled by default in v0.3.0, and requires the controller flag `--enable-dedicated`; it is not a security boundary and is not covered by release acceptance. It ships with one server and an exact-selector NetworkPolicy per volume that permits discovered node InternalIPs and Node pod CIDRs, but this is not workload authentication. Service source-NAT and NetworkPolicy ordering are CNI-dependent and can either make arbitrary pod traffic appear allowed or block a legitimate cross-node kernel mount.
 
 ## Pod Security
 

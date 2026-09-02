@@ -55,7 +55,7 @@ So the bet is **execution, not invention**:
 
 1. **Zero-config install** — the others make you supply a server or a backing PVC first.
 2. **Server lifecycle is the controller's job** — create, place, restart, GC. Nobody else does this outside Longhorn.
-3. **Modes in one StorageClass** (`shared` / `dedicated` / `hostpath`) — pick isolation vs pod count per workload.
+3. **Modes in one StorageClass** (`shared` / `hostpath`, plus experimental `dedicated`) — pick isolation vs pod count per workload.
 4. **Maintained + honest docs** — the archived projects died from neglect and unclear scope, not from bad architecture. Being alive is the differentiator.
 
 Non-goals, stated up front: no replication, no sync HA, no distributed FS. Those are
@@ -473,7 +473,7 @@ Go, `sigs.k8s.io/sig-storage-lib-external-provisioner/v10` + `controller-runtime
 
 **M2 — v0.2.0**: `mode=dedicated`, node selection + affinity, preflight agent, **`mode=hostpath` + its own `WaitForFirstConsumer` StorageClass (§4, §5)**, explicit `mountOptions` defaults, server readiness probe + resource requests, idle-server GC, ownership params, quieter Ganesha image (drop the unused D-Bus/Kerberos/rpcbind noise) and documented effective capability set, Helm chart, kustomize, multi-arch release, metrics (`/metrics`: volumes, bytes, mount errors).
 
-**M3 — v0.3.0**: shared/dedicated/hostpath modes, packaging and upgrade gates, node preflight,
+**M3 — v0.3.0**: shared/hostpath modes, packaging and upgrade gates, node preflight,
 free-space provisioning floor, tuning/mode docs, and a Kubernetes n-2 kind matrix. Real-hardware
 benchmarks (§3), quota-backed capacity enforcement (`loop` / `xfsquota`), resize, and the full
 distro/CNI matrix remain blocked post-v0.3; no benchmark number ships until the required hardware exists.
@@ -624,5 +624,16 @@ Reality corrects the plan; the plan does not get to be wrong quietly.
   ClusterIP on TCP/2049 for more than 60 seconds because the policy must allow node-originated
   kubelet mounts and Service dataplane source rewriting can present pod traffic as node traffic.
   Dedicated mode is therefore an independent endpoint/failure domain, not a portable
-  multi-tenant authorization boundary. Gate D and the v0.3.0 release remain blocked pending an
-  authenticated transport or another design that can distinguish authorized mounts.
+  multi-tenant authorization boundary.
+- **2026-09-02, dedicated mode descoped from v0.3.0** — a second Gate D run reproduced the
+  opposite failure too: after moving NetworkPolicy creation ahead of the Deployment and adding
+  node InternalIP and pod-CIDR peers, the *authorized* consumer failed to become Ready. Both
+  failure directions are placement- and dataplane-dependent, so no portable guarantee exists.
+  Rather than ship an isolation claim the architecture cannot keep, `mode: dedicated` leaves the
+  supported v0.3.0 surface: the controller refuses it unless started with `--enable-dedicated`
+  (Helm `controller.enableDedicated`, default `false`), the e2e suite asserts that refusal by
+  default, and the isolation suite becomes opt-in and non-gating behind
+  `LOCAL_RWX_E2E_DEDICATED=1`. Existing dedicated volumes are still deleted and cleaned up with
+  the flag off. Gate D no longer blocks the release; a supported dedicated mode needs an
+  authenticated per-volume path or an explicitly CNI-specific pre-DNAT backend with its own
+  conformance matrix, and is deferred past v0.3.0.

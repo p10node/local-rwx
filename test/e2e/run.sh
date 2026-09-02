@@ -6,6 +6,10 @@ node_image=${LOCAL_RWX_E2E_NODE_IMAGE:-kindest/node:v1.35.0}
 context=kind-$cluster
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 results=${LOCAL_RWX_E2E_RESULTS:-$root/.tmp/e2e}
+# Experimental dedicated-mode isolation. Off by default: it is descoped from the
+# supported v0.3.0 surface, so it must not gate a release.
+run_dedicated=${LOCAL_RWX_E2E_DEDICATED:-0}
+dedicated_isolation_ok=true
 server_ns=local-rwx-server
 controller_ns=local-rwx-system
 test_ns=local-rwx-e2e
@@ -254,22 +258,40 @@ for pvc in pvcs:
 PY
 pass "three hostpath StatefulSet claims get separate WFFC PVs with consumer-node affinity"
 
-printf '\n== dedicated endpoint isolation and cleanup ==\n'
+printf '\n== dedicated mode is descoped from the supported surface ==\n'
+# Dedicated mode is experimental and off by default in v0.3.0: its per-volume
+# NetworkPolicy cannot portably distinguish an authorized kernel NFS mount from
+# arbitrary pod TCP after Service NAT. The default path below asserts the
+# descope holds. Set LOCAL_RWX_E2E_DEDICATED=1 to run the experimental
+# isolation suite instead; it does not gate a release.
 kubectl --context "$context" apply -f - <<'EOF'
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata: {name: local-rwx-dedicated}
 provisioner: local-rwx.p10node.io/provisioner
-reclaimPolicy: Delete
-volumeBindingMode: Immediate
 parameters:
   mode: dedicated
   path: /var/lib/local-rwx
-  archiveOnDelete: "true"
-  rootSquash: "true"
-  minFreeBytes: 1Gi
-mountOptions: [nfsvers=4.1, hard, noatime, nodiratime]
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
 EOF
+if [ "$run_dedicated" != "1" ]; then
+apply_claim dedicated-disabled local-rwx-dedicated
+mode_event_deadline=$((SECONDS + 60))
+until kubectl --context "$context" -n "$test_ns" get events --field-selector involvedObject.name=dedicated-disabled -o json | python3 -c 'import json,sys; assert any(e.get("reason")=="ModeNotEnabled" and e.get("type")=="Warning" for e in json.load(sys.stdin)["items"])' >/dev/null 2>&1; do
+  (( SECONDS < mode_event_deadline )) || fail "disabled dedicated mode did not emit an actionable ModeNotEnabled Warning Event"
+  sleep 1
+done
+[ "$(kubectl --context "$context" -n "$test_ns" get pvc dedicated-disabled -o jsonpath='{.status.phase}')" != "Bound" ] || fail "dedicated PVC bound while the mode is disabled"
+[ -z "$(kubectl --context "$context" -n "$server_ns" get deployment -o name 2>/dev/null | grep 'local-rwx-ded-' || true)" ] || fail "a dedicated server was created while the mode is disabled"
+kubectl --context "$context" -n "$test_ns" delete pvc dedicated-disabled --wait=true
+pass "dedicated mode is refused with an actionable event and creates no server"
+else
+printf '\n== experimental dedicated isolation and cleanup (non-gating) ==\n'
+kubectl --context "$context" -n "$controller_ns" patch deployment local-rwx-controller --type=json -p='[
+  {"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--enable-dedicated"}
+]'
+kubectl --context "$context" -n "$controller_ns" rollout status deployment/local-rwx-controller --timeout=180s
 dedicated_isolation_ok=true
 apply_claim dedicated local-rwx-dedicated
 dedicated_uid=$(kubectl --context "$context" -n "$test_ns" get pvc dedicated -o jsonpath='{.metadata.uid}')
@@ -345,6 +367,7 @@ while kubectl --context "$context" -n "$server_ns" get deployment "$dedicated_na
   sleep 2
 done
 pass "dedicated resources are removed after the PVC and PV are deleted"
+fi
 
 printf '\n== database label warning remains advisory ==\n'
 kubectl --context "$context" -n "$test_ns" apply -f - <<'EOF'
@@ -635,7 +658,7 @@ docker exec "$migration_node" rm -rf /var/lib/local-rwx/migration-adoption
 kubectl --context "$context" -n "$test_ns" delete statefulset hostpath --wait=true
 kubectl --context "$context" -n "$test_ns" delete pvc -l app=hostpath --wait=true
 
-if ! $dedicated_isolation_ok; then
-  fail "Gate D mandatory dedicated NetworkPolicy isolation did not pass"
+if [ "$run_dedicated" = "1" ] && ! $dedicated_isolation_ok; then
+  fail "experimental dedicated NetworkPolicy isolation did not pass"
 fi
 printf '\nALL_E2E_CHECKS_PASS\n'

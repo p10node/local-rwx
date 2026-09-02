@@ -143,6 +143,9 @@ spec:
         - --server-image={{ .Values.server.image.repository }}:{{ default (printf "v%s" .Chart.AppVersion) .Values.server.image.tag }}
         - --shared-server-gc-grace={{ .Values.controller.sharedServerGC.grace }}
         - --shared-server-gc-interval={{ .Values.controller.sharedServerGC.interval }}
+{{- if .Values.controller.enableDedicated }}
+        - --enable-dedicated
+{{- end }}
         ports:
         - {name: metrics, containerPort: 8080, protocol: TCP}
         - {name: health, containerPort: 8081, protocol: TCP}

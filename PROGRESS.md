@@ -19,8 +19,9 @@
 - [x] Gate B — W1 controller MVP merged; merged-main static, multi-arch, and kind e2e passed; final W5 APPROVED
 - [ ] Gate C — a historical serial candidate passed, but that evidence is stale after later
   source changes; a fresh final-candidate run is required
-- [ ] Gate D — all non-isolation checks passed; mandatory dedicated NetworkPolicy isolation failed
-- [ ] Gate E — W4 blocked on Gate D and real hardware
+- [ ] Gate D — descoped 2026-09-02: dedicated mode left the supported v0.3.0 surface, so the
+  isolation suite is opt-in and non-gating; the remaining non-isolation checks move into Gate C
+- [ ] Gate E — W4 blocked on real hardware (owner-only)
 
 ## Open questions for the human
 - Confirm final name `local-rwx` (recommended) versus `local-pwx`.
@@ -236,3 +237,39 @@ truthful release path:
 No W5 approval was issued. The post-review documentation correction changes the candidate bytes,
 so the reviewed fingerprint is retained only as evidence of the blocked snapshot, not approval of
 the current worktree. No commit, tag, image, chart, or release was published.
+
+### Descope decision — 2026-09-02 — dedicated mode
+
+Owner decision after the `BLOCKED` W5 review: `mode: dedicated` leaves the supported v0.3.0
+surface rather than shipping an isolation claim the architecture cannot keep. Gate D is no longer
+a release gate.
+
+The mode is not deleted; it is fenced:
+
+- The controller refuses to provision `mode: dedicated` unless started with `--enable-dedicated`
+  (Helm `controller.enableDedicated`, default `false`), and emits an actionable `ModeNotEnabled`
+  Warning Event naming both the shared alternative and the opt-in flag.
+- Deletion and endpoint cleanup stay available with the flag off, so turning the mode off never
+  strands a volume that was provisioned while it was on. `TestDeleteDedicatedVolumeSucceedsWhenModeIsDisabled`
+  locks that in.
+- The default `deploy/manifest/local-rwx.yaml` renders unchanged: the chart emits no flag when the
+  value is `false`, and packaging equivalence still passes.
+- `test/e2e/run.sh` asserts the descope by default — a dedicated PVC must stay unbound, emit
+  `ModeNotEnabled`, and create no `local-rwx-ded-*` server. `LOCAL_RWX_E2E_DEDICATED=1` runs the
+  experimental isolation suite instead, and its result no longer fails the run.
+- `README.md`, `docs/modes.md`, and `docs/security.md` state that dedicated mode is experimental,
+  off by default, not covered by release acceptance, and not a security boundary.
+
+What this does not change: portable per-volume authorization still needs an authenticated path or
+an explicitly CNI-specific pre-DNAT backend with its own conformance matrix. Neither exists, and
+neither is promised in v0.3.0.
+
+Still open after this decision:
+
+- Gate C must be re-run on the final candidate; its recorded evidence is stale.
+- Gate E still requires authorized physical hardware and is owner-only.
+- The four W5 findings (agent Node-patch privilege and host `/` mount, upgrade preflight not
+  reconciling ClusterIP against managed PVs, self-pinned v0.1.0 fixture hashes, and the missing
+  fail-closed Gate E owner-evidence guard in the release workflow) are unresolved.
+
+No commit beyond the local branch, and no tag, image, chart, or release was published.

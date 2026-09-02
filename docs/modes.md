@@ -2,7 +2,7 @@
 
 `local-rwx` installs two StorageClasses by default:
 
-- `local-rwx`: NFSv4.1 ReadWriteMany. Select `mode: shared` (the default) or create a class with `mode: dedicated`.
+- `local-rwx`: NFSv4.1 ReadWriteMany. `mode: shared` is the default and the only supported RWX mode in v0.3.0. `mode: dedicated` is experimental and disabled unless the controller is started with `--enable-dedicated`.
 - `local-rwx-hostpath`: node-local ReadWriteOnce with `WaitForFirstConsumer`.
 
 Data is not replicated in any mode. A node loss is a data outage and may be permanent if the local disk is lost.
@@ -29,13 +29,17 @@ One NFS-Ganesha server runs on each data node and exports one stable filesystem.
 
 The controller removes an idle shared server only after its last PV is gone and `--shared-server-gc-grace` has elapsed (default `10m`). It checks every `--shared-server-gc-interval` (default `1m`). Deleting a server while any PV still references it is forbidden.
 
-## `dedicated`
+## `dedicated` (experimental, disabled by default)
 
-Each PVC gets its own Deployment, ClusterIP Service, PDB, and NetworkPolicy. The policy allows NFS traffic from node InternalIPs and Node pod CIDRs because legitimate kubelet mount sources differ by dataplane. This is exposure reduction, not portable pod authorization: arbitrary pods can share an allowed source identity after Service NAT, while another placement can block a legitimate cross-node mount. Dedicated resources are deleted with their PVC/PV lifecycle.
+Dedicated mode is **not part of the supported v0.3.0 surface**. The controller rejects a `mode: dedicated` StorageClass with a `ModeNotEnabled` Warning Event unless it is started with `--enable-dedicated` (Helm `controller.enableDedicated: true`). Its acceptance suite does not gate a release, and no isolation property is claimed for it.
 
-Use dedicated mode when a separate server failure domain and export are worth the additional pod and memory cost. It is still local, non-replicated storage and is not safe for hostile multi-tenancy.
+Each PVC gets its own Deployment, ClusterIP Service, PDB, and NetworkPolicy. The policy allows NFS traffic from node InternalIPs and Node pod CIDRs because legitimate kubelet mount sources differ by dataplane. This is exposure reduction, not portable pod authorization: arbitrary pods can share an allowed source identity after Service NAT, while another placement can block a legitimate cross-node mount. Both failure modes were observed live on Kubernetes 1.35 with Calico v3.31.6 — an outsider reaching the ClusterIP continuously, and an authorized consumer failing to mount — so a green result on one topology is not a guarantee on another. Dedicated resources are deleted with their PVC/PV lifecycle.
 
-Example StorageClass:
+Enable it only for a separate server failure domain and export, never as a security boundary. Portable per-volume authorization needs an authenticated path (for example Kerberos-backed exports) or an explicitly CNI-specific pre-DNAT backend with its own conformance matrix; neither exists yet.
+
+Turning the flag back off never strands data: existing dedicated PVs are still deleted and their endpoints cleaned up. Only new provisioning is refused.
+
+Example StorageClass (requires `--enable-dedicated`):
 
 ```yaml
 apiVersion: storage.k8s.io/v1

@@ -236,6 +236,7 @@ func TestProvisionDedicatedUsesPVNameIdentityAndPerVolumeEndpoint(t *testing.T) 
 	server := &fakeServer{ip: "10.96.2.50"}
 	dirs := &fakeDirectories{}
 	p := New(fake.NewSimpleClientset(readyNodeForProvision("worker-a")), server, dirs, record.NewFakeRecorder(20))
+	p.EnableDedicated()
 	pv, _, err := p.Provision(context.Background(), ext.ProvisionOptions{PVName: "pvc-pvc-uid", PVC: pvcForProvision("dedicated", "pvc-uid"), StorageClass: &storagev1.StorageClass{Parameters: map[string]string{"mode": "dedicated"}}})
 	if err != nil {
 		t.Fatal(err)
@@ -258,6 +259,7 @@ func TestProvisionDedicatedRollsBackEndpointAfterDirectoryFailureWithUncanceledC
 	server := &fakeServer{ip: "10.96.2.50"}
 	dirs := &fakeDirectories{ensureErr: errors.New("directory failed")}
 	p := New(fake.NewSimpleClientset(readyNodeForProvision("worker-a")), server, dirs, record.NewFakeRecorder(20))
+	p.EnableDedicated()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_, _, err := p.Provision(ctx, ext.ProvisionOptions{PVName: "pvc-rollback", PVC: pvcForProvision("dedicated", "rollback"), StorageClass: &storagev1.StorageClass{Parameters: map[string]string{"mode": "dedicated"}}})
@@ -276,6 +278,7 @@ func TestProvisionDedicatedRetainsPrimaryAndRollbackErrors(t *testing.T) {
 	server := &fakeServer{ip: "10.96.2.50", deleteErr: errors.New("cleanup failed")}
 	dirs := &fakeDirectories{ensureErr: errors.New("directory failed")}
 	p := New(fake.NewSimpleClientset(readyNodeForProvision("worker-a")), server, dirs, record.NewFakeRecorder(20))
+	p.EnableDedicated()
 	_, _, err := p.Provision(context.Background(), ext.ProvisionOptions{PVName: "pvc-rollback-errors", PVC: pvcForProvision("dedicated", "rollback-errors"), StorageClass: &storagev1.StorageClass{Parameters: map[string]string{"mode": "dedicated"}}})
 	if err == nil || !strings.Contains(err.Error(), "directory failed") || !strings.Contains(err.Error(), "cleanup failed") {
 		t.Fatalf("Provision() error=%v, want joined primary and cleanup failures", err)
@@ -445,4 +448,47 @@ func existingPVForProvision(node, clusterIP string) *corev1.PersistentVolume {
 		AnnotationRootSquash:  "true",
 		AnnotationServiceIP:   clusterIP,
 	}}, Spec: corev1.PersistentVolumeSpec{PersistentVolumeSource: corev1.PersistentVolumeSource{NFS: &corev1.NFSVolumeSource{Server: clusterIP, Path: "/export/pvc-existing"}}}}
+}
+
+func TestProvisionRejectsDedicatedWhenNotEnabled(t *testing.T) {
+	recorder := record.NewFakeRecorder(20)
+	server := &fakeServer{ip: "10.96.2.50"}
+	p := New(fake.NewSimpleClientset(readyNodeForProvision("worker-a")), server, &fakeDirectories{}, recorder)
+	_, _, err := p.Provision(context.Background(), ext.ProvisionOptions{PVName: "pvc-pvc-uid", PVC: pvcForProvision("dedicated", "pvc-uid"), StorageClass: &storagev1.StorageClass{Parameters: map[string]string{"mode": "dedicated"}}})
+	if err == nil {
+		t.Fatal("dedicated mode must be rejected unless the controller opts in")
+	}
+	if server.dedicatedCreates != 0 {
+		t.Fatalf("no dedicated endpoint may be created when the mode is disabled: creates=%d", server.dedicatedCreates)
+	}
+	if !strings.Contains(err.Error(), "--enable-dedicated") || !strings.Contains(err.Error(), "mode: shared") {
+		t.Fatalf("error=%q, want an actionable rejection naming both the shared alternative and the opt-in flag", err)
+	}
+	select {
+	case event := <-recorder.Events:
+		if !strings.Contains(event, "Warning ModeNotEnabled") {
+			t.Fatalf("event=%q, want a ModeNotEnabled Warning", event)
+		}
+	default:
+		t.Fatal("expected an actionable ModeNotEnabled Warning Event")
+	}
+}
+
+func TestDeleteDedicatedVolumeSucceedsWhenModeIsDisabled(t *testing.T) {
+	server := &fakeServer{ip: "10.96.2.50"}
+	dirs := &fakeDirectories{}
+	enabled := New(fake.NewSimpleClientset(readyNodeForProvision("worker-a")), server, dirs, record.NewFakeRecorder(20))
+	enabled.EnableDedicated()
+	pv, _, err := enabled.Provision(context.Background(), ext.ProvisionOptions{PVName: "pvc-pvc-uid", PVC: pvcForProvision("dedicated", "pvc-uid"), StorageClass: &storagev1.StorageClass{Parameters: map[string]string{"mode": "dedicated"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Disabling the mode must never strand a volume that was provisioned while it was on.
+	disabled := New(fake.NewSimpleClientset(readyNodeForProvision("worker-a")), server, dirs, record.NewFakeRecorder(20))
+	if err := disabled.Delete(context.Background(), pv); err != nil {
+		t.Fatalf("deleting an existing dedicated PV must work with the mode disabled: %v", err)
+	}
+	if server.dedicatedDeletes != 1 {
+		t.Fatalf("dedicated endpoint cleanup calls=%d, want 1", server.dedicatedDeletes)
+	}
 }

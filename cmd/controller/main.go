@@ -31,12 +31,13 @@ import (
 var version = "dev"
 
 func main() {
-	var showVersion, recoverEndpoints, agentMode bool
+	var showVersion, recoverEndpoints, agentMode, enableDedicated bool
 	var namespace, serverImage, agentHostRoot, agentStoragePath, agentListen string
 	var sharedServerGCGrace, sharedServerGCInterval time.Duration
 	flag.BoolVar(&showVersion, "version", false, "print version and exit")
 	flag.BoolVar(&recoverEndpoints, "recover", false, "recreate missing NFS Services at ClusterIPs recorded in existing PVs before starting")
 	flag.BoolVar(&agentMode, "agent", false, "run the per-node NFS client and free-space preflight agent")
+	flag.BoolVar(&enableDedicated, "enable-dedicated", false, "provision dedicated-mode volumes; experimental, per-volume network isolation is not portable across CNIs")
 	flag.StringVar(&agentHostRoot, "agent-host-root", "/host", "host filesystem mount used by the agent")
 	flag.StringVar(&agentStoragePath, "agent-storage-path", localagent.DefaultStoragePath, "absolute host storage path represented by free-space telemetry")
 	flag.StringVar(&agentListen, "agent-listen", ":8082", "agent metrics listen address")
@@ -84,6 +85,10 @@ func main() {
 	servers := nfs.NewEnsurer(client, namespace, serverImage)
 	directories := provisioner.NewJobDirectoryManager(client, namespace, serverImage)
 	backend := provisioner.New(client, servers, directories, recorder)
+	if enableDedicated {
+		backend.EnableDedicated()
+		ctrl.Log.Info("dedicated mode enabled; per-volume network isolation is not portable across CNIs and is not covered by release acceptance")
+	}
 	if err := backend.InitializeMetrics(ctx); err != nil {
 		fatal(err, "initialize volume metrics from existing PVs")
 	}

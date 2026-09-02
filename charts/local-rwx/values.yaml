@@ -13,6 +13,13 @@ controller:
   sharedServerGC:
     grace: 10m
     interval: 1m
+  # Dedicated mode is experimental and off by default. Its per-volume
+  # NetworkPolicy is exposure reduction, not portable pod authorization: after
+  # Service NAT a standard policy cannot distinguish an authorized kernel NFS
+  # mount from arbitrary pod TCP, and the result varies by CNI and placement.
+  # Enabling it is not covered by release acceptance. Existing dedicated volumes
+  # are always deleted and cleaned up correctly even while this stays false.
+  enableDedicated: false
 
 server:
   image:
@@ -20,6 +27,7 @@ server:
     tag: ""
 
 storageClass:
+  # shared or hostpath. dedicated additionally requires controller.enableDedicated.
   mode: shared
   path: /var/lib/local-rwx
   archiveOnDelete: true
