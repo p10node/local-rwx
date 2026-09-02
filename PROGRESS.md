@@ -17,8 +17,8 @@
   - `go version` → `go1.26.4 darwin/arm64`
 - [x] Gate A — W0 merged; 5/5 required checks passed after merge; final W5 APPROVED
 - [x] Gate B — W1 controller MVP merged; merged-main static, multi-arch, and kind e2e passed; final W5 APPROVED
-- [ ] Gate C — a historical serial candidate passed, but that evidence is stale after later
-  source changes; a fresh final-candidate run is required
+- [x] Gate C — re-run on the current candidate after the descope and the four W5 fixes; all four
+  packaging scenarios passed, including the pinned v0.1.0 to v0.3.0 upgrade
 - [ ] Gate D — descoped 2026-09-02: dedicated mode left the supported v0.3.0 surface, so the
   isolation suite is opt-in and non-gating; the remaining non-isolation checks move into Gate C
 - [ ] Gate E — W4 blocked on real hardware (owner-only)
@@ -268,8 +268,112 @@ Still open after this decision:
 
 - Gate C must be re-run on the final candidate; its recorded evidence is stale.
 - Gate E still requires authorized physical hardware and is owner-only.
-- The four W5 findings (agent Node-patch privilege and host `/` mount, upgrade preflight not
-  reconciling ClusterIP against managed PVs, self-pinned v0.1.0 fixture hashes, and the missing
-  fail-closed Gate E owner-evidence guard in the release workflow) are unresolved.
 
 No commit beyond the local branch, and no tag, image, chart, or release was published.
+
+### W5 findings remediated — 2026-09-02
+
+All four additional W5 blockers are fixed, each with a regression lock:
+
+1. **Agent privilege.** The agent held cluster-wide `nodes: get, update, patch` and mounted host
+   `/` read-only. RBAC cannot scope a Node write to the writer's own Node, so any compromised
+   agent pod could taint, label, or cordon every Node; host `/` also exposed `/var/lib/kubelet`,
+   which holds every Secret mounted on that node. Free-space telemetry now travels on a Lease
+   named after the node in `local-rwx-server`; the agent ClusterRole drops to
+   `nodes: get, list, watch` with lease writes from a namespaced Role. Host mounts are now only
+   read-only `/usr`, `/sbin`, `/bin`, `/proc`, and the storage path. Locked by
+   `TestSelectIgnoresFreeSpaceAnnotationsOnTheNodeObject`, `failOnNodeWrites` in the agent tests,
+   `TestAgentHoldsNoClusterScopedWriteOrHostRoot` against the shipped manifest, and an e2e
+   assertion that the Node object stays clean.
+2. **Upgrade preflight.** `validateService` was called with the Service's own ClusterIP, making
+   the check a tautology; a recreated Service with a fresh address passed preflight while its PVs
+   still mounted the old one. `provisioner.RecordedEndpointIPs` now supplies the immutable address
+   managed PVs actually mount, and a disagreement fails the whole fleet's preflight before any
+   mutation, naming both addresses and pointing at `--recover`. Inconsistent PV bookkeeping also
+   fails closed rather than picking a winner.
+3. **Fixture provenance.** The v0.1.0 chart fixture pinned sha256 hashes about itself, and its six
+   files were not the historical bytes — each had its trailing newline stripped. The fixture is
+   restored to the exact bytes of `2a65cb42ece588705390949214af0385d6fdc128`, and the test now
+   recomputes each file's git blob id and requires the tree at that commit to reference exactly
+   that set. `lint-and-unit` checks out full history so the commit half runs in CI.
+4. **Gate E guard.** `hack/gate-e-guard.sh` runs first in the tag workflow's preflight, before any
+   build or push, and refuses unless `docs/benchmarks.md` carries owner evidence a reader can
+   re-derive: at least three physical nodes named, committed and executable reproduction script,
+   non-empty results file, and a matching sha256. It refuses today, which is correct. `make gate-e`
+   runs it locally and `docs/runbook.md` documents the required format.
+
+### Gate C re-run — 2026-09-02 — PASS
+
+The recorded Gate C evidence was stale after the descope and the four W5 remediations, so it was
+re-run on the current candidate:
+
+```sh
+for scenario in manifest helm kustomize upgrade; do
+  LOCAL_RWX_ACCEPTANCE_CLUSTER="local-rwx-gate-c-w5-$scenario" \
+    ./test/packaging/acceptance.sh "$scenario"
+done
+```
+
+Raw log: `.tmp/gate-c-w5.log`. All four scenarios passed on fresh three-node kind clusters that
+were each deleted afterwards. Markers:
+
+```text
+INSTALL_OBJECTS_PASS hostpath=WaitForFirstConsumer agent=Ready proc=/proc telemetry=lease(bytes,path,time) agent_node_patch=no dedicated_rbac=create
+ACCEPTANCE_PASS scenario=manifest
+ACCEPTANCE_PASS scenario=helm
+ACCEPTANCE_PASS scenario=kustomize
+UPGRADE_PASS from=0.1.0 to=0.3.0 fsid=51996 consumer_uid=7170f902-647f-41f8-a263-979986e68112 restarts=0
+ACCEPTANCE_PASS scenario=upgrade
+```
+
+The upgrade retained the shared export FSID, the consumer pod UID, and a restart count of zero
+across the pinned v0.1.0 to v0.3.0 transition. `agent_node_patch=no` is a live RBAC check that the
+agent ServiceAccount cannot patch Nodes, and the harness now asserts the agent's host mounts by
+name and refuses a host `/` mount.
+
+The first attempt failed on the `manifest` scenario: the harness asserted the agent's `/proc`
+mount by volume index, and narrowing the agent's host access reordered that list. The assertions
+are now name-based, which is what a mount-set change should not be able to silently defeat.
+
+### Lifecycle e2e re-run — 2026-09-02 — PASS
+
+```sh
+LOCAL_RWX_E2E_CLUSTER=local-rwx-e2e-w5 ./test/e2e/run.sh
+```
+
+Raw log: `.tmp/e2e-w5.log`. Exit `0` with `ALL_E2E_CHECKS_PASS` on a fresh three-node kind cluster
+that was deleted afterwards. 17 checks passed, including the two the descope and the W5 fixes
+introduced:
+
+- `dedicated mode is refused with an actionable event and creates no server` — a `mode: dedicated`
+  PVC stays unbound, emits `ModeNotEnabled`, and produces no `local-rwx-ded-*` Deployment.
+- the install check now waits on the per-node free-space **Lease** and asserts the Node object
+  carries no `local-rwx.p10node.io/free-bytes` annotation, so the agent's loss of Node write
+  access is verified live rather than only in the manifest.
+
+The rest is unchanged behaviour: shared RWX across workers, hostpath WFFC with per-PV node
+affinity, database advisory warning, Ganesha capability bounds, server restart with no `ESTALE`
+and no consumer restart, idempotent controller restart, archive-on-delete both ways, Service
+finalizer protection, refusal to replace a missing immutable endpoint, `--recover` at the recorded
+ClusterIP, quiet NFSv4-only startup with no port 111, shared-server GC, and the documented
+retain-and-rebind migration.
+
+The experimental dedicated isolation suite (`LOCAL_RWX_E2E_DEDICATED=1`) was deliberately not run:
+it is descoped, non-gating, and its result does not bear on this candidate.
+
+### Remaining release blocker — 2026-09-02
+
+Gate E only. It needs benchmark numbers measured on at least three physical nodes, which no CI
+runner and no kind cluster can produce, and the owner has not provided authorized hardware.
+`hack/gate-e-guard.sh` runs first in the tag workflow and refuses today, so a tag cannot publish
+around it. Everything else on the current candidate is green:
+
+| Gate | State |
+|---|---|
+| A | PASS (W0, historical) |
+| B | PASS (W1, historical) |
+| C | PASS — re-run on this candidate, four scenarios incl. v0.1.0 to v0.3.0 upgrade |
+| D | descoped — dedicated mode left the supported surface; refusal asserted by e2e |
+| E | BLOCKED — owner hardware required |
+
+No commit beyond the local branch, and no tag, image, chart, or release has been published.

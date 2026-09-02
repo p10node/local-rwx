@@ -76,8 +76,16 @@ assert_current_install() {
   kubectl --context "$context" -n local-rwx-system rollout status deployment/local-rwx-controller --timeout=180s
   kubectl --context "$context" -n local-rwx-server rollout status daemonset/local-rwx-agent --timeout=180s
   test "$(kubectl --context "$context" get storageclass local-rwx-hostpath -o jsonpath='{.volumeBindingMode}')" = "WaitForFirstConsumer"
-  test "$(kubectl --context "$context" -n local-rwx-server get daemonset local-rwx-agent -o jsonpath='{.spec.template.spec.volumes[1].hostPath.path}')" = "/proc"
-  test "$(kubectl --context "$context" -n local-rwx-server get daemonset local-rwx-agent -o jsonpath='{.spec.template.spec.volumes[2].hostPath.path}:{.spec.template.spec.volumes[2].hostPath.type}')" = "$expected_backing_path:DirectoryOrCreate"
+  # Assert by volume name, not position: the agent's mount set changes as its
+  # host access is narrowed, and a positional check silently asserts the wrong
+  # volume when it does.
+  agent_volumes=$(kubectl --context "$context" -n local-rwx-server get daemonset local-rwx-agent -o jsonpath='{range .spec.template.spec.volumes[*]}{.name}={.hostPath.path}:{.hostPath.type}{"\n"}{end}')
+  printf '%s\n' "$agent_volumes" | grep -Fxq "host-proc=/proc:Directory"
+  printf '%s\n' "$agent_volumes" | grep -Fxq "storage-root=$expected_backing_path:DirectoryOrCreate"
+  # The agent must not mount host /: that exposes /var/lib/kubelet, which holds
+  # every Secret mounted on the node.
+  ! printf '%s\n' "$agent_volumes" | grep -Eq '=/:'
+  test "$(kubectl --context "$context" auth can-i patch nodes --as=system:serviceaccount:local-rwx-server:local-rwx-agent 2>/dev/null || true)" = "no"
   kubectl --context "$context" auth can-i create networkpolicies.networking.k8s.io --as=system:serviceaccount:local-rwx-system:local-rwx-controller -n local-rwx-server | grep -Fx yes
   test "$(kubectl --context "$context" auth can-i delete nodes --as=system:serviceaccount:local-rwx-system:local-rwx-controller 2>/dev/null || true)" = "no"
   for node in "$cluster-control-plane" "$cluster-worker" "$cluster-worker2"; do
@@ -92,7 +100,7 @@ assert_current_install() {
       sleep 1
     done
   done
-  echo "INSTALL_OBJECTS_PASS hostpath=WaitForFirstConsumer agent=Ready proc=/proc telemetry=bytes,path,time dedicated_rbac=create"
+  echo "INSTALL_OBJECTS_PASS hostpath=WaitForFirstConsumer agent=Ready proc=/proc telemetry=lease(bytes,path,time) agent_node_patch=no dedicated_rbac=create"
 }
 
 case "$scenario" in
