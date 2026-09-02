@@ -37,6 +37,13 @@ func RecoverServers(ctx context.Context, client kubernetes.Interface, servers Se
 		if pv.Annotations[AnnotationProvisioner] != ProvisionerName {
 			continue
 		}
+		mode := pv.Annotations[AnnotationMode]
+		if mode == "" {
+			mode = "shared"
+		}
+		if mode != "shared" {
+			continue
+		}
 		record, err := recoveryRecordFromPV(pv.Name, pv.Annotations, pv.Spec.NFS == nil, func() string {
 			if pv.Spec.NFS == nil {
 				return ""

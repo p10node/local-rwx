@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
@@ -30,6 +31,8 @@ type fakeServer struct {
 	recoveredIP      string
 	dedicatedCreates int
 	dedicatedDeletes int
+	deleteErr        error
+	deleteCanceled   bool
 }
 
 func (f *fakeServer) Ensure(context.Context, string, string, bool) (string, error) {
@@ -53,14 +56,16 @@ func (f *fakeServer) EnsureDedicated(context.Context, string, string, bool, stri
 	return f.ip, 1234, nil
 }
 
-func (f *fakeServer) DeleteDedicated(context.Context, string) error {
+func (f *fakeServer) DeleteDedicated(ctx context.Context, _ string) error {
 	f.dedicatedDeletes++
-	return nil
+	f.deleteCanceled = ctx.Err() != nil
+	return f.deleteErr
 }
 
 type fakeDirectories struct {
 	ensure, remove int
 	mode           string
+	ensureErr      error
 }
 
 func (f *fakeDirectories) Ensure(context.Context, string, string, string, string) error {
@@ -75,7 +80,7 @@ func (f *fakeDirectories) Delete(context.Context, string, string, string, string
 func (f *fakeDirectories) EnsureMode(_ context.Context, _, _, _, _ string, mode string, _ uint32, _, _ int64) error {
 	f.ensure++
 	f.mode = mode
-	return nil
+	return f.ensureErr
 }
 
 func (f *fakeDirectories) DeleteMode(_ context.Context, _, _, _, _ string, mode, _ string, _ bool) error {
@@ -134,9 +139,96 @@ func TestProvisionUsesExplicitSafeNFS41MountOptions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"nfsvers=4.1", "hard", "noatime", "nodiratime", "nconnect=4"}
+	want := []string{"nfsvers=4.1", "hard", "noatime", "nodiratime"}
 	if strings.Join(pv.Spec.MountOptions, ",") != strings.Join(want, ",") {
 		t.Fatalf("mount options=%v", pv.Spec.MountOptions)
+	}
+}
+
+func TestProvisionCopiesStorageClassMountOptions(t *testing.T) {
+	client := fake.NewSimpleClientset(readyNodeForProvision("worker-a"))
+	p := New(client, &fakeServer{ip: "10.96.1.44"}, &fakeDirectories{}, record.NewFakeRecorder(20))
+	want := []string{"nfsvers=4.1", "hard", "noatime", "actimeo=60", "nconnect=4"}
+	pv, _, err := p.Provision(context.Background(), ext.ProvisionOptions{
+		PVName:       "pvc-u",
+		PVC:          pvcForProvision("claim", "u"),
+		StorageClass: &storagev1.StorageClass{MountOptions: want},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(pv.Spec.MountOptions, ",") != strings.Join(want, ",") {
+		t.Fatalf("mount options=%v, want %v", pv.Spec.MountOptions, want)
+	}
+}
+
+func TestProvisionRejectsSoftMountWithActionableEvent(t *testing.T) {
+	for _, option := range []string{"soft", " SOFT ", "softerr", "SoFtErR"} {
+		t.Run(strings.TrimSpace(option), func(t *testing.T) {
+			recorder := record.NewFakeRecorder(20)
+			server := &fakeServer{ip: "10.96.1.44"}
+			p := New(fake.NewSimpleClientset(readyNodeForProvision("worker-a")), server, &fakeDirectories{}, recorder)
+			_, _, err := p.Provision(context.Background(), ext.ProvisionOptions{
+				PVName:       "pvc-u",
+				PVC:          pvcForProvision("claim", "u"),
+				StorageClass: &storagev1.StorageClass{MountOptions: []string{"nfsvers=4.1", option}},
+			})
+			if err == nil || !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(strings.TrimSpace(option))) || !strings.Contains(err.Error(), "hard") {
+				t.Fatalf("Provision() error=%v, want %q rejection with hard-mount fix", err, option)
+			}
+			if server.calls != 0 {
+				t.Fatalf("unsafe mount options reached server creation: calls=%d", server.calls)
+			}
+			select {
+			case event := <-recorder.Events:
+				if !strings.Contains(event, "Warning UnsafeMountOptions") || !strings.Contains(event, "hard") {
+					t.Fatalf("event=%q", event)
+				}
+			default:
+				t.Fatal("expected actionable UnsafeMountOptions Warning Event")
+			}
+		})
+	}
+}
+
+func TestProvisionRejectsMountOptionsOutsideNFS41HardTCPContract(t *testing.T) {
+	tests := []struct {
+		name    string
+		options []string
+		want    string
+	}{
+		{name: "NFSv3", options: []string{"nfsvers=3", "hard"}, want: "4.1"},
+		{name: "wrong minor", options: []string{"vers=4.2", "hard"}, want: "4.1"},
+		{name: "conflicting versions", options: []string{"nfsvers=4.1", "vers=3", "hard"}, want: "4.1"},
+		{name: "missing version", options: []string{"hard", "noatime"}, want: "4.1"},
+		{name: "missing hard", options: []string{"nfsvers=4.1", "noatime"}, want: "hard"},
+		{name: "UDP", options: []string{"nfsvers=4.1", "hard", "proto=udp"}, want: "TCP"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			recorder := record.NewFakeRecorder(20)
+			server := &fakeServer{ip: "10.96.1.44"}
+			p := New(fake.NewSimpleClientset(readyNodeForProvision("worker-a")), server, &fakeDirectories{}, recorder)
+			_, _, err := p.Provision(context.Background(), ext.ProvisionOptions{
+				PVName:       "pvc-u",
+				PVC:          pvcForProvision("claim", "u"),
+				StorageClass: &storagev1.StorageClass{MountOptions: tt.options},
+			})
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("Provision() error=%v, want rejection mentioning %q", err, tt.want)
+			}
+			if server.calls != 0 {
+				t.Fatalf("invalid mount options reached server creation: calls=%d", server.calls)
+			}
+			select {
+			case event := <-recorder.Events:
+				if !strings.Contains(event, "Warning UnsafeMountOptions") || !strings.Contains(event, tt.want) {
+					t.Fatalf("event=%q, want actionable rejection mentioning %q", event, tt.want)
+				}
+			default:
+				t.Fatal("expected actionable UnsafeMountOptions Warning Event")
+			}
+		})
 	}
 }
 
@@ -159,6 +251,34 @@ func TestProvisionDedicatedUsesPVNameIdentityAndPerVolumeEndpoint(t *testing.T) 
 	}
 	if server.dedicatedDeletes != 1 {
 		t.Fatalf("dedicated deletes=%d", server.dedicatedDeletes)
+	}
+}
+
+func TestProvisionDedicatedRollsBackEndpointAfterDirectoryFailureWithUncanceledContext(t *testing.T) {
+	server := &fakeServer{ip: "10.96.2.50"}
+	dirs := &fakeDirectories{ensureErr: errors.New("directory failed")}
+	p := New(fake.NewSimpleClientset(readyNodeForProvision("worker-a")), server, dirs, record.NewFakeRecorder(20))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _, err := p.Provision(ctx, ext.ProvisionOptions{PVName: "pvc-rollback", PVC: pvcForProvision("dedicated", "rollback"), StorageClass: &storagev1.StorageClass{Parameters: map[string]string{"mode": "dedicated"}}})
+	if err == nil || !strings.Contains(err.Error(), "directory failed") {
+		t.Fatalf("Provision() error=%v, want primary directory failure", err)
+	}
+	if server.dedicatedDeletes != 1 {
+		t.Fatalf("dedicated deletes=%d, want exactly one", server.dedicatedDeletes)
+	}
+	if server.deleteCanceled {
+		t.Fatal("dedicated cleanup inherited canceled provisioning context")
+	}
+}
+
+func TestProvisionDedicatedRetainsPrimaryAndRollbackErrors(t *testing.T) {
+	server := &fakeServer{ip: "10.96.2.50", deleteErr: errors.New("cleanup failed")}
+	dirs := &fakeDirectories{ensureErr: errors.New("directory failed")}
+	p := New(fake.NewSimpleClientset(readyNodeForProvision("worker-a")), server, dirs, record.NewFakeRecorder(20))
+	_, _, err := p.Provision(context.Background(), ext.ProvisionOptions{PVName: "pvc-rollback-errors", PVC: pvcForProvision("dedicated", "rollback-errors"), StorageClass: &storagev1.StorageClass{Parameters: map[string]string{"mode": "dedicated"}}})
+	if err == nil || !strings.Contains(err.Error(), "directory failed") || !strings.Contains(err.Error(), "cleanup failed") {
+		t.Fatalf("Provision() error=%v, want joined primary and cleanup failures", err)
 	}
 }
 
@@ -291,8 +411,26 @@ func TestRecoverServersUsesPVBookkeepingToPinClusterIP(t *testing.T) {
 	}
 }
 
+func TestRecoverServersSkipsHostpathAndDedicatedVolumes(t *testing.T) {
+	volumes := []runtime.Object{
+		&corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "hostpath", Annotations: map[string]string{AnnotationProvisioner: ProvisionerName, AnnotationMode: "hostpath"}}},
+		&corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "dedicated", Annotations: map[string]string{AnnotationProvisioner: ProvisionerName, AnnotationMode: "dedicated"}}},
+	}
+	server := &fakeServer{}
+	if err := RecoverServers(context.Background(), fake.NewSimpleClientset(volumes...), server); err != nil {
+		t.Fatalf("non-shared volumes blocked shared recovery: %v", err)
+	}
+	if server.recoveries != 0 {
+		t.Fatalf("recoveries=%d, want none for hostpath/dedicated volumes", server.recoveries)
+	}
+}
+
 func readyNodeForProvision(name string) *corev1.Node {
-	return &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}, Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}}}
+	return &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, Annotations: map[string]string{
+		"local-rwx.p10node.io/free-bytes":             "10737418240",
+		"local-rwx.p10node.io/free-bytes-observed-at": time.Now().UTC().Format(time.RFC3339Nano),
+		"local-rwx.p10node.io/free-bytes-path":        "/var/lib/local-rwx",
+	}}, Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}}}
 }
 
 func pvcForProvision(name string, uid types.UID) *corev1.PersistentVolumeClaim {

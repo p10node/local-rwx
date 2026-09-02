@@ -5,10 +5,12 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -74,6 +76,73 @@ func TestDedicatedServerRetryCompletesPartialEndpointWithoutChangingClusterIP(t 
 	}
 }
 
+func TestDedicatedProvisioningRollsBackResourcesCreatedBeforeFailure(t *testing.T) {
+	for _, resource := range []string{"deployments", "poddisruptionbudgets", "networkpolicies"} {
+		t.Run(resource, func(t *testing.T) {
+			client := fakeWithServiceIPs()
+			client.PrependReactor("create", resource, func(clienttesting.Action) (bool, runtime.Object, error) {
+				return true, nil, errors.New("injected create failure")
+			})
+			ensurer := NewEnsurer(client, "local-rwx-server", "server:test")
+			if _, _, err := ensurer.EnsureDedicated(context.Background(), "worker-a", "/data", true, "pvc-rollback"); err == nil {
+				t.Fatal("EnsureDedicated succeeded despite injected failure")
+			}
+			services, _ := client.CoreV1().Services("local-rwx-server").List(context.Background(), metav1.ListOptions{})
+			deployments, _ := client.AppsV1().Deployments("local-rwx-server").List(context.Background(), metav1.ListOptions{})
+			pdbs, _ := client.PolicyV1().PodDisruptionBudgets("local-rwx-server").List(context.Background(), metav1.ListOptions{})
+			policies, _ := client.NetworkingV1().NetworkPolicies("local-rwx-server").List(context.Background(), metav1.ListOptions{})
+			if len(services.Items)+len(deployments.Items)+len(pdbs.Items)+len(policies.Items) != 0 {
+				t.Fatalf("partial dedicated endpoint remains after %s failure: services=%d deployments=%d pdbs=%d policies=%d", resource, len(services.Items), len(deployments.Items), len(pdbs.Items), len(policies.Items))
+			}
+		})
+	}
+}
+
+func TestDedicatedProvisioningRollsBackCreateWhoseResponseTimedOut(t *testing.T) {
+	client := fakeWithServiceIPs()
+	client.PrependReactor("create", "services", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		create := action.(clienttesting.CreateAction)
+		if err := client.Tracker().Create(corev1.SchemeGroupVersion.WithResource("services"), create.GetObject(), "local-rwx-server"); err != nil {
+			t.Fatalf("persist timed-out Service in fake API: %v", err)
+		}
+		return true, nil, errors.New("injected response timeout")
+	})
+	ensurer := NewEnsurer(client, "local-rwx-server", "server:test")
+	if _, _, err := ensurer.EnsureDedicated(context.Background(), "worker-a", "/data", true, "pvc-timeout"); err == nil {
+		t.Fatal("EnsureDedicated succeeded despite ambiguous create timeout")
+	}
+	if _, err := client.CoreV1().Services("local-rwx-server").Get(context.Background(), DedicatedName("pvc-timeout"), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("timed-out create left Service behind: %v", err)
+	}
+}
+
+func TestDedicatedRollbackDoesNotDeleteEndpointAfterPVExists(t *testing.T) {
+	client := fakeWithServiceIPs()
+	ensurer := NewEnsurer(client, "local-rwx-server", "server:test")
+	const pvName = "pvc-protected"
+	if _, _, err := ensurer.EnsureDedicated(context.Background(), "worker-a", "/data", true, pvName); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.CoreV1().PersistentVolumes().Create(context.Background(), &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: pvName}}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	name := DedicatedName(pvName)
+	pdb, err := client.PolicyV1().PodDisruptionBudgets("local-rwx-server").Get(context.Background(), name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pdb.Spec.Selector.MatchLabels = map[string]string{"unsafe": "true"}
+	if _, err := client.PolicyV1().PodDisruptionBudgets("local-rwx-server").Update(context.Background(), pdb, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ensurer.EnsureDedicated(context.Background(), "worker-a", "/data", true, pvName); err == nil {
+		t.Fatal("EnsureDedicated accepted drifted endpoint")
+	}
+	if _, err := client.CoreV1().Services("local-rwx-server").Get(context.Background(), name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("PV-fenced rollback deleted endpoint Service: %v", err)
+	}
+}
+
 func TestDedicatedEndpointsHaveDistinctNetworkPolicySelectors(t *testing.T) {
 	client := fakeWithServiceIPs()
 	ensurer := NewEnsurer(client, "local-rwx-server", "server:test")
@@ -86,6 +155,10 @@ func TestDedicatedEndpointsHaveDistinctNetworkPolicySelectors(t *testing.T) {
 	two, _ := client.NetworkingV1().NetworkPolicies("local-rwx-server").Get(context.Background(), DedicatedName("pvc-two"), metav1.GetOptions{})
 	if one.Spec.PodSelector.MatchLabels["local-rwx.p10node.io/pv"] == two.Spec.PodSelector.MatchLabels["local-rwx.p10node.io/pv"] {
 		t.Fatalf("dedicated NetworkPolicies share selector: one=%v two=%v", one.Spec.PodSelector.MatchLabels, two.Spec.PodSelector.MatchLabels)
+	}
+	peers := one.Spec.Ingress[0].From
+	if len(peers) != 2 || peers[0].IPBlock == nil || peers[0].IPBlock.CIDR != "10.244.0.0/24" || peers[1].IPBlock == nil || peers[1].IPBlock.CIDR != "192.0.2.10/32" {
+		t.Fatalf("dedicated NetworkPolicy ingress=%#v, want node pod CIDRs and InternalIP /32 peers", peers)
 	}
 }
 
@@ -103,6 +176,13 @@ func TestEnsureServerCreatesLoadBearingPinnedResources(t *testing.T) {
 	svc, _ := client.CoreV1().Services("local-rwx-server").Get(context.Background(), name, metav1.GetOptions{})
 	if !contains(svc.Finalizers, ResourceFinalizer) || len(svc.Spec.Ports) != 1 || svc.Spec.Ports[0].Port != 2049 || svc.Spec.Ports[0].Protocol != corev1.ProtocolTCP {
 		t.Fatalf("unsafe service: %#v", svc)
+	}
+	policies, err := client.NetworkingV1().NetworkPolicies("local-rwx-server").List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(policies.Items) != 0 {
+		t.Fatalf("shared endpoint got a non-portable NetworkPolicy: %#v", policies.Items)
 	}
 	dep, _ := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), name, metav1.GetOptions{})
 	assertDeploymentSafety(t, dep, "worker-a", "/var/lib/local-rwx")
@@ -145,7 +225,21 @@ func assertDeploymentSafety(t *testing.T, dep *appsv1.Deployment, nodeName, host
 	}
 }
 
-func TestEnsureServerIsIdempotent(t *testing.T) {
+func TestEnsureServerPublishesProvisioningLeaseBeforePVCanBePersisted(t *testing.T) {
+	client, ensurer, _ := establishedEndpoint(t)
+	if _, err := ensurer.Ensure(context.Background(), "worker-a", "/data", true); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := client.CoreV1().Services("local-rwx-server").Get(context.Background(), ServerName("worker-a"), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := time.Parse(time.RFC3339Nano, svc.Annotations["local-rwx.p10node.io/provisioning-since"]); err != nil {
+		t.Fatalf("provisioning lease=%q: %v", svc.Annotations["local-rwx.p10node.io/provisioning-since"], err)
+	}
+}
+
+func TestEnsureServerRenewsLeaseWithoutChangingEndpointCoordinates(t *testing.T) {
 	client, ensurer, first := establishedEndpoint(t)
 	client.ClearActions()
 	second, err := ensurer.Ensure(context.Background(), "worker-a", "/data", true)
@@ -155,7 +249,21 @@ func TestEnsureServerIsIdempotent(t *testing.T) {
 	if first != second {
 		t.Fatalf("ClusterIP changed: %s -> %s", first, second)
 	}
-	assertNoMutatingActions(t, client)
+	updates := 0
+	for _, action := range client.Actions() {
+		switch action.GetVerb() {
+		case "create", "patch", "delete", "deletecollection":
+			t.Fatalf("Ensure performed unexpected mutating action %s %s", action.GetVerb(), action.GetResource().Resource)
+		case "update":
+			if action.GetResource().Resource != "services" {
+				t.Fatalf("Ensure updated %s while renewing only the lifecycle lease", action.GetResource().Resource)
+			}
+			updates++
+		}
+	}
+	if updates != 1 {
+		t.Fatalf("Service lease updates=%d, want exactly one", updates)
+	}
 }
 
 func TestEnsureExistingServerDoesNotApplyImageDriftOnProvisioningPath(t *testing.T) {
@@ -169,6 +277,165 @@ func TestEnsureExistingServerDoesNotApplyImageDriftOnProvisioningPath(t *testing
 	}
 	if got := dep.Spec.Template.Spec.Containers[0].Image; got != "server:old" {
 		t.Fatalf("existing server image=%q after PVC hot-path Validate, want server:old", got)
+	}
+}
+
+func TestReconcileServerImagesUpdatesExistingManagedDeployment(t *testing.T) {
+	client, _, _ := establishedEndpointWithImage(t, "server:old")
+	upgrader := NewEnsurer(client, "local-rwx-server", "server:new")
+	if err := upgrader.ReconcileServerImages(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	dep, err := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), ServerName("worker-a"), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := dep.Spec.Template.Spec.Containers[0].Image; got != "server:new" {
+		t.Fatalf("server image=%q, want server:new", got)
+	}
+}
+
+func TestReconcileServerImagesMigratesExactV010SharedShapeAtomically(t *testing.T) {
+	client, _, _ := establishedEndpointWithImage(t, "server:old")
+	name := ServerName("worker-a")
+	dep, _ := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), name, metav1.GetOptions{})
+	dep.Spec.Template.Spec.Containers[0].ReadinessProbe = nil
+	dep.Spec.Template.Spec.Containers[0].Resources = corev1.ResourceRequirements{}
+	if _, err := client.AppsV1().Deployments("local-rwx-server").Update(context.Background(), dep, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewEnsurer(client, "local-rwx-server", "server:new").ReconcileServerImages(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	dep, _ = client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), name, metav1.GetOptions{})
+	if got := dep.Spec.Template.Spec.Containers[0].Image; got != "server:new" {
+		t.Fatalf("image=%q, want server:new", got)
+	}
+	if err := validateDeployment(dep, "worker-a", "/data", true); err != nil {
+		t.Fatalf("migrated deployment is not current-safe: %v", err)
+	}
+}
+
+func TestReconcileServerImagesRejectsDriftBeforeImageMutation(t *testing.T) {
+	tests := map[string]func(t *testing.T, client *fake.Clientset){
+		"hostPath": func(t *testing.T, client *fake.Clientset) {
+			dep, _ := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), ServerName("worker-a"), metav1.GetOptions{})
+			dep.Spec.Template.Spec.Volumes[0].HostPath.Path = "/wrong"
+			_, _ = client.AppsV1().Deployments("local-rwx-server").Update(context.Background(), dep, metav1.UpdateOptions{})
+		},
+		"managed labels": func(t *testing.T, client *fake.Clientset) {
+			dep, _ := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), ServerName("worker-a"), metav1.GetOptions{})
+			dep.Labels = map[string]string{"app.kubernetes.io/name": "local-rwx-server"}
+			_, _ = client.AppsV1().Deployments("local-rwx-server").Update(context.Background(), dep, metav1.UpdateOptions{})
+		},
+		"privilege": func(t *testing.T, client *fake.Clientset) {
+			dep, _ := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), ServerName("worker-a"), metav1.GetOptions{})
+			privileged := true
+			dep.Spec.Template.Spec.Containers[0].SecurityContext.Privileged = &privileged
+			_, _ = client.AppsV1().Deployments("local-rwx-server").Update(context.Background(), dep, metav1.UpdateOptions{})
+		},
+		"lifecycle": func(t *testing.T, client *fake.Clientset) {
+			dep, _ := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), ServerName("worker-a"), metav1.GetOptions{})
+			dep.Spec.Template.Spec.Containers[0].Lifecycle = &corev1.Lifecycle{}
+			_, _ = client.AppsV1().Deployments("local-rwx-server").Update(context.Background(), dep, metav1.UpdateOptions{})
+		},
+		"Service selector": func(t *testing.T, client *fake.Clientset) {
+			svc, _ := client.CoreV1().Services("local-rwx-server").Get(context.Background(), ServerName("worker-a"), metav1.GetOptions{})
+			svc.Spec.Selector = map[string]string{"unsafe": "true"}
+			_, _ = client.CoreV1().Services("local-rwx-server").Update(context.Background(), svc, metav1.UpdateOptions{})
+		},
+		"PDB selector": func(t *testing.T, client *fake.Clientset) {
+			pdb, _ := client.PolicyV1().PodDisruptionBudgets("local-rwx-server").Get(context.Background(), ServerName("worker-a"), metav1.GetOptions{})
+			pdb.Spec.Selector.MatchLabels = map[string]string{"unsafe": "true"}
+			_, _ = client.PolicyV1().PodDisruptionBudgets("local-rwx-server").Update(context.Background(), pdb, metav1.UpdateOptions{})
+		},
+	}
+	for name, drift := range tests {
+		t.Run(name, func(t *testing.T) {
+			client, _, _ := establishedEndpointWithImage(t, "server:old")
+			drift(t, client)
+			if err := NewEnsurer(client, "local-rwx-server", "server:new").ReconcileServerImages(context.Background()); err == nil {
+				t.Fatal("unsafe endpoint was upgraded")
+			}
+			dep, _ := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), ServerName("worker-a"), metav1.GetOptions{})
+			if got := dep.Spec.Template.Spec.Containers[0].Image; got != "server:old" {
+				t.Fatalf("unsafe endpoint image=%q, want unchanged server:old", got)
+			}
+		})
+	}
+}
+
+func TestReconcileServerImagesRejectsDedicatedEndpointDrift(t *testing.T) {
+	tests := map[string]func(t *testing.T, client *fake.Clientset, name string){
+		"hostPath": func(t *testing.T, client *fake.Clientset, name string) {
+			dep, _ := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), name, metav1.GetOptions{})
+			dep.Spec.Template.Spec.Volumes[0].HostPath.Path = "/wrong"
+			_, _ = client.AppsV1().Deployments("local-rwx-server").Update(context.Background(), dep, metav1.UpdateOptions{})
+		},
+		"capabilities": func(t *testing.T, client *fake.Clientset, name string) {
+			dep, _ := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), name, metav1.GetOptions{})
+			dep.Spec.Template.Spec.Containers[0].SecurityContext.Capabilities.Add = []corev1.Capability{"SYS_ADMIN"}
+			_, _ = client.AppsV1().Deployments("local-rwx-server").Update(context.Background(), dep, metav1.UpdateOptions{})
+		},
+		"Service": func(t *testing.T, client *fake.Clientset, name string) {
+			svc, _ := client.CoreV1().Services("local-rwx-server").Get(context.Background(), name, metav1.GetOptions{})
+			svc.Spec.Selector = map[string]string{"unsafe": "true"}
+			_, _ = client.CoreV1().Services("local-rwx-server").Update(context.Background(), svc, metav1.UpdateOptions{})
+		},
+		"PDB": func(t *testing.T, client *fake.Clientset, name string) {
+			pdb, _ := client.PolicyV1().PodDisruptionBudgets("local-rwx-server").Get(context.Background(), name, metav1.GetOptions{})
+			pdb.Spec.Selector.MatchLabels = map[string]string{"unsafe": "true"}
+			_, _ = client.PolicyV1().PodDisruptionBudgets("local-rwx-server").Update(context.Background(), pdb, metav1.UpdateOptions{})
+		},
+		"NetworkPolicy": func(t *testing.T, client *fake.Clientset, name string) {
+			policy, _ := client.NetworkingV1().NetworkPolicies("local-rwx-server").Get(context.Background(), name, metav1.GetOptions{})
+			policy.Spec.Ingress = nil
+			_, _ = client.NetworkingV1().NetworkPolicies("local-rwx-server").Update(context.Background(), policy, metav1.UpdateOptions{})
+		},
+	}
+	for driftName, drift := range tests {
+		t.Run(driftName, func(t *testing.T) {
+			client := fakeWithServiceIPs()
+			creator := NewEnsurer(client, "local-rwx-server", "server:old")
+			if _, _, err := creator.EnsureDedicated(context.Background(), "worker-a", "/data", true, "pvc-drift"); err != nil {
+				t.Fatal(err)
+			}
+			name := DedicatedName("pvc-drift")
+			dep, _ := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), name, metav1.GetOptions{})
+			dep.Status.AvailableReplicas = 1
+			_, _ = client.AppsV1().Deployments("local-rwx-server").UpdateStatus(context.Background(), dep, metav1.UpdateOptions{})
+			drift(t, client, name)
+			if err := NewEnsurer(client, "local-rwx-server", "server:new").ReconcileServerImages(context.Background()); err == nil {
+				t.Fatal("unsafe dedicated endpoint was upgraded")
+			}
+			dep, _ = client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), name, metav1.GetOptions{})
+			if got := dep.Spec.Template.Spec.Containers[0].Image; got != "server:old" {
+				t.Fatalf("unsafe dedicated endpoint image=%q, want server:old", got)
+			}
+		})
+	}
+}
+
+func TestReconcileServerImagesPreflightsFleetBeforeAnyMutation(t *testing.T) {
+	client, _, _ := establishedEndpointWithImage(t, "server:old")
+	shared, _ := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), ServerName("worker-a"), metav1.GetOptions{})
+	shared.Spec.Template.Spec.Volumes[0].HostPath.Path = "/wrong"
+	_, _ = client.AppsV1().Deployments("local-rwx-server").Update(context.Background(), shared, metav1.UpdateOptions{})
+	creator := NewEnsurer(client, "local-rwx-server", "server:old")
+	if _, _, err := creator.EnsureDedicated(context.Background(), "worker-a", "/data", true, "pvc-safe"); err != nil {
+		t.Fatal(err)
+	}
+	dedicatedName := DedicatedName("pvc-safe")
+	dedicated, _ := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), dedicatedName, metav1.GetOptions{})
+	dedicated.Status.AvailableReplicas = 1
+	_, _ = client.AppsV1().Deployments("local-rwx-server").UpdateStatus(context.Background(), dedicated, metav1.UpdateOptions{})
+
+	if err := NewEnsurer(client, "local-rwx-server", "server:new").ReconcileServerImages(context.Background()); err == nil {
+		t.Fatal("aggregate reconciliation did not report unsafe shared endpoint")
+	}
+	dedicated, _ = client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), dedicatedName, metav1.GetOptions{})
+	if got := dedicated.Spec.Template.Spec.Containers[0].Image; got != "server:old" {
+		t.Fatalf("safe endpoint was partially upgraded to %q before fleet preflight failed", got)
 	}
 }
 
@@ -491,7 +758,13 @@ func contains(values []string, wanted string) bool {
 var _ = policyv1.PodDisruptionBudget{}
 
 func fakeWithServiceIPs() *fake.Clientset {
-	client := fake.NewSimpleClientset()
+	client := fake.NewSimpleClientset(&corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-a"},
+		Spec:       corev1.NodeSpec{PodCIDRs: []string{"10.244.0.0/24"}},
+		Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{
+			Type: corev1.NodeInternalIP, Address: "192.0.2.10",
+		}}},
+	})
 	client.PrependReactor("create", "services", func(action clienttesting.Action) (bool, runtime.Object, error) {
 		create := action.(clienttesting.CreateAction)
 		svc := create.GetObject().(*corev1.Service).DeepCopy()

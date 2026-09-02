@@ -17,8 +17,9 @@
   - `go version` → `go1.26.4 darwin/arm64`
 - [x] Gate A — W0 merged; 5/5 required checks passed after merge; final W5 APPROVED
 - [x] Gate B — W1 controller MVP merged; merged-main static, multi-arch, and kind e2e passed; final W5 APPROVED
-- [ ] Gate C — W2 unblocked by Gate B
-- [ ] Gate D — W3 unblocked by Gate B
+- [ ] Gate C — a historical serial candidate passed, but that evidence is stale after later
+  source changes; a fresh final-candidate run is required
+- [ ] Gate D — all non-isolation checks passed; mandatory dedicated NetworkPolicy isolation failed
 - [ ] Gate E — W4 blocked on Gate D and real hardware
 
 ## Open questions for the human
@@ -26,8 +27,8 @@
 - Is a real Kubernetes cluster with at least three physical nodes available for Gate E? kind is valid only for correctness/smoke tests, not published cross-node benchmark numbers.
 
 ## Known issues
-- Debian Ganesha 4.3 logs optional D-Bus, Kerberos, and rpcbind failures even though the
-  NFSv4.1-only data path works; M1 should suppress these misleading optional-integration logs.
+- The server entrypoint suppresses Debian Ganesha 4.3 optional D-Bus, Kerberos, and rpcbind
+  integrations; Gate D verifies quiet NFSv4-only startup and no listener on port 111.
 - Dropping all runtime-default Linux capabilities breaks Ganesha VFS `set_threadgroups`;
   the server adds the two required capabilities but currently retains runtime defaults.
 - kind performance numbers are development observations only and must not be published as
@@ -141,3 +142,97 @@ server OCI index     sha256:957693ab0fa867750beef715827d049776d2e3d6d7318366d8b2
 ```
 
 No image, chart, tag, release, or other artifact was published.
+
+### Gate C — 2026-09-02 — HISTORICAL EVIDENCE, SUPERSEDED
+
+The fail-fast serial run used its then-current candidate for manifest, Helm, Kustomize, and
+the pinned historical v0.1.0-to-v0.3.0 upgrade:
+
+```sh
+for scenario in manifest helm kustomize upgrade; do
+  LOCAL_RWX_ACCEPTANCE_CLUSTER="local-rwx-gate-c-final-$scenario" \
+    ./test/packaging/acceptance.sh "$scenario"
+done
+```
+
+Raw log: `.tmp/gate-c-final.log`. Final marker:
+
+```text
+GATE_C_PASS 2026-09-01T23:05:31Z
+```
+
+The upgrade retained the Helm release at revision 2, immutable Service/PV endpoint identity,
+shared export FSID, consumer UID and restart count zero; pre-upgrade data remained readable,
+post-upgrade writes succeeded, and no `ESTALE` appeared. Every cluster was deleted. Source
+changes after this run make it historical evidence only, not a current Gate C PASS.
+
+### Gate D — 2026-09-02 — BLOCKED
+
+Two fresh runs on Kubernetes 1.35 with Calico v3.31.6 demonstrated topology-dependent behavior:
+
+```sh
+bash -o pipefail -c './test/e2e/run.sh 2>&1 | tee .tmp/gate-d-current.log'
+bash -o pipefail -c './test/e2e/run.sh 2>&1 | tee .tmp/gate-d-adversarial.log'
+```
+
+The first command exited `0` with `ALL_E2E_CHECKS_PASS`. It proved shared RWX, hostpath WFFC
+and node affinity, one placement of dedicated consumer/outsider pods, database warning,
+dedicated cleanup, capability bounds, server/controller restart, archive/delete behavior,
+immutable ClusterIP recovery, quiet NFSv4-only startup, shared-server GC, and retain/rebind
+migration. It is not accepted as final isolation evidence because its dedicated probe used one
+unconstrained outsider placement.
+
+The adversarial run started an outsider before dedicated endpoint publication and added raw
+TCP probes from the mounted consumer and normal pods pinned to every cluster node, against both
+the server PodIP and Service ClusterIP. It exited `1` and deleted all three kind nodes because
+the authorized `dedicated-consumer` itself did not become Ready within 180 seconds. This fresh
+failure occurred after moving NetworkPolicy creation before Deployment creation and after adding
+node InternalIP and Node pod-CIDR peers. Earlier live evidence also showed the opposite unsafe
+failure mode: an outsider could reach the Service ClusterIP continuously for more than 60 seconds.
+
+Together the runs show that standard NetworkPolicy around an in-tree NFS ClusterIP cannot
+portably distinguish an authorized kernel mount from arbitrary pod TCP: NAT/policy ordering and
+observed source identity vary with placement and dataplane. A one-off green topology is not a
+release guarantee. Gate D and release remain red pending an authenticated per-volume path or an
+explicitly CNI-specific pre-DNAT security backend with its own conformance matrix. No image,
+chart, tag, commit, or release was published.
+
+### Final non-cluster verification — 2026-09-02
+
+After the final NetworkPolicy ordering, adversarial harness, and documentation changes, the
+following checks passed on the blocked candidate: deterministic `make generate` twice, `make
+test`, uncached `go test ./...`, `go vet ./...`, `golangci-lint run ./...`, `make build`, packaging
+tests, `helm lint`, shell syntax checks, and `git diff --check`. Marker:
+
+```text
+FINAL_NON_CLUSTER_GATES_PASS
+GENERATION_FINGERPRINT=3ebac0580f5a745001dd50e07a5609106664941da7baead4cc302c32e0f5e8b3
+```
+
+These green static gates do not override mandatory Gate D or owner-blocked Gate E.
+
+### Independent W5 — 2026-09-02 — BLOCKED
+
+The final read-only review independently recomputed candidate fingerprint
+`c9ed6bac54429eb18cf0ab5fd1350f5312a87b5321ff0379441c06feb7007d5f` at both the start and end
+of review. Its verdict was `BLOCKED`. It confirmed stale Gate C evidence, mandatory Gate D
+failure, the portable NetworkPolicy limitation, and owner-blocked Gate E. It also identified
+four additional release blockers that were not remediated because the candidate already has no
+truthful release path:
+
+1. The node agent mounts the complete host root read-only and its shared ServiceAccount can patch
+   any Node object. Kubernetes RBAC cannot restrict that permission to the pod's own node or to
+   the three telemetry annotations. A least-privilege telemetry transport is required; merely
+   removing the unused `update` verb does not close the `patch` privilege.
+2. Image-upgrade preflight validates a Service ClusterIP against itself rather than reconciling it
+   with the immutable address recorded by managed PVs. A forcibly recreated Service could pass
+   preflight while existing PVs still reference its old address.
+3. The v0.1.0 fixture test pins self-declared hashes rather than deriving exact provenance from
+   historical commit `2a65cb42ece588705390949214af0385d6fdc128`; the observed files differ from
+   the commit by trailing-newline bytes even though their current semantics match.
+4. The tag release workflow has no fail-closed Gate E owner-evidence guard. If C and D later turn
+   green, a tag could publish without authorized physical-hardware evidence.
+
+No W5 approval was issued. The post-review documentation correction changes the candidate bytes,
+so the reviewed fingerprint is retained only as evidence of the blocked snapshot, not approval of
+the current worktree. No commit, tag, image, chart, or release was published.

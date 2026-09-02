@@ -39,7 +39,8 @@ Three from a source review, folded into M2 in `PLAN.md` §14:
 
 1. **No `mountOptions` on the StorageClass.** Ship explicit defaults: `nfsvers=4.1`, `hard`
    (never `soft` — a soft mount turns a restarting server into silent corruption),
-   `noatime`, `nodiratime`, and `nconnect=4` where the client kernel supports it. Note in
+   `noatime` and `nodiratime`. Keep `nconnect=4` operator opt-in because client support
+   varies. Note in
    the docs that `PV.spec.mountOptions` is fixed at provision time, so this is a decision,
    not a tunable.
 2. **No readiness probe on the server pod.** It joins the Service before Ganesha has bound

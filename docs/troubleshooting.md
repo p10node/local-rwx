@@ -23,7 +23,7 @@ sudo apt-get install nfs-common
 sudo dnf install nfs-utils
 ```
 
-The preflight agent is planned for v0.2.0; v0.1.0 requires this node prerequisite to be checked during installation.
+The installed preflight agent checks this prerequisite every minute and emits `NFSClientUnavailable` Warning Events. Confirm `daemonset/local-rwx-agent` is Ready and inspect its pod logs if the Node lacks `local-rwx.p10node.io/free-bytes`.
 
 If the helper exists, verify from the node host network namespace that the PV's `spec.nfs.server` ClusterIP is reachable on TCP 2049. Do not replace it with Service DNS: kubelet mounts from the host namespace, which commonly cannot resolve cluster Service names.
 

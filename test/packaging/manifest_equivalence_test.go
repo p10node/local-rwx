@@ -3,6 +3,7 @@ package packaging_test
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -51,6 +52,50 @@ func TestKustomizeDefaultsMatchGeneratedManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertObjectsEqual(t, "default Kustomize", rendered, generated)
+}
+
+func TestAcceptanceHarnessIsFailClosedAndPinsRealPreviousRelease(t *testing.T) {
+	root := repositoryRoot(t)
+	harness, err := os.ReadFile(filepath.Join(root, "test/packaging/acceptance.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(harness)
+	for _, required := range []string{
+		"cleanup() (",
+		"*e*) echo \"HARNESS_FAIL_CLOSED_PASS\"",
+		"previous_commit=2a65cb42ece588705390949214af0385d6fdc128",
+		"helm install local-rwx \"$root/test/packaging/fixtures/chart-v0.1.0\"",
+		"git -C \"$root\" archive \"$previous_commit\"",
+	} {
+		if !strings.Contains(script, required) {
+			t.Fatalf("acceptance harness is missing fail-closed/N-1 invariant %q", required)
+		}
+	}
+	chart, err := os.ReadFile(filepath.Join(root, "test/packaging/fixtures/chart-v0.1.0/Chart.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(chart), "version: 0.1.0") || !strings.Contains(string(chart), "appVersion: \"0.1.0\"") {
+		t.Fatal("vendored N-1 chart fixture is not version/appVersion 0.1.0")
+	}
+	fixtureHashes := map[string]string{
+		".helmignore":            "709d27034fa97901e5c24c80bd13fda1aecfe9e567b00a7dde2f2b0d60d38696",
+		"Chart.yaml":             "06de587540e326aa14a2911173c295292c99cf69e60f570aea655fa80cff399b",
+		"files/install.tpl":      "fecad3f8615f5c7429656a1f0099373e138e8eacb823259c9ac0eadfefefd679",
+		"templates/NOTES.txt":    "18d7b448b6ed783aa7332bcda84c40cb4a9a892f75d9dda5e1b4e0f9c1ed37d3",
+		"templates/install.yaml": "84e6021b6e093c7ea629ec302d2e9a21074db53b453ec42fe5669642d46eeb76",
+		"values.yaml":            "dd38b472ccfc0bb18dbf7212b388ff7d6fa483b864ae99b22825a9e90fde9ae8",
+	}
+	for name, expected := range fixtureHashes {
+		contents, err := os.ReadFile(filepath.Join(root, "test/packaging/fixtures/chart-v0.1.0", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if actual := fmt.Sprintf("%x", sha256.Sum256(contents)); actual != expected {
+			t.Fatalf("vendored N-1 fixture %s hash=%s, want pinned historical bytes %s", name, actual, expected)
+		}
+	}
 }
 
 func assertObjectsEqual(t *testing.T, source string, gotYAML, wantYAML []byte) {

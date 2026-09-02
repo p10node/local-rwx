@@ -1,4 +1,4 @@
-.PHONY: generate test unit build verify e2e
+.PHONY: generate test unit build verify e2e packaging-acceptance
 
 generate:
 	go run ./deploy/generate -output deploy/manifest/local-rwx.yaml
@@ -14,9 +14,16 @@ build:
 
 verify: generate
 	git diff --check
+	git diff --exit-code -- deploy/manifest/local-rwx.yaml
+	git diff --exit-code -- deploy/kustomize/base/install.yaml
 	go test ./...
 	go vet ./...
 	$(MAKE) build
 
 e2e:
 	./test/e2e/run.sh
+
+packaging-acceptance:
+	@for scenario in manifest helm kustomize upgrade; do \
+		./test/packaging/acceptance.sh "$$scenario" || exit; \
+	done

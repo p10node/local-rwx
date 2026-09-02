@@ -1,0 +1,84 @@
+# Storage modes
+
+`local-rwx` installs two StorageClasses by default:
+
+- `local-rwx`: NFSv4.1 ReadWriteMany. Select `mode: shared` (the default) or create a class with `mode: dedicated`.
+- `local-rwx-hostpath`: node-local ReadWriteOnce with `WaitForFirstConsumer`.
+
+Data is not replicated in any mode. A node loss is a data outage and may be permanent if the local disk is lost.
+
+## Choose one replication layer
+
+| Workload | Replicates itself? | Needs | Recommended storage |
+|---|---:|---|---|
+| MongoDB replica set | yes | RWO per pod | `local-rwx-hostpath` or another local-path class |
+| Redis Sentinel or Cluster | yes | RWO per pod | `local-rwx-hostpath` |
+| Postgres with streaming replication / CloudNativePG | yes | RWO per pod | `local-rwx-hostpath` |
+| Kafka, Elasticsearch, ClickHouse, Cassandra | yes | RWO per pod | `local-rwx-hostpath` |
+| Single Postgres that must survive node loss | no | durable RWO | replicated storage such as Longhorn |
+| Nextcloud or WordPress uploads | n/a | RWX | `local-rwx` shared mode |
+| Airflow DAGs/logs, Jenkins/GitLab shared cache | n/a | RWX | `local-rwx` shared mode |
+| Shared ML datasets and model weights | n/a | read-mostly RWX | `local-rwx` shared mode |
+| Pipeline scratch shared by stages | n/a | RWX | `local-rwx` shared mode |
+
+Do not run a database on an NFS-backed class. MongoDB WiredTiger does not support remote filesystems. PostgreSQL and SQLite rely on `fsync` and locking semantics that are hazardous over NFS; a stalled server can produce hung I/O or a wedged database instead of a clean failure. A known database label on an NFS PVC produces a `DatabaseOnNFS` Warning Event, but provisioning continues because the label is only a heuristic.
+
+## `shared`
+
+One NFS-Ganesha server runs on each data node and exports one stable filesystem. Every PVC gets an isolated subdirectory. This minimizes server pods and is the zero-config default.
+
+The controller removes an idle shared server only after its last PV is gone and `--shared-server-gc-grace` has elapsed (default `10m`). It checks every `--shared-server-gc-interval` (default `1m`). Deleting a server while any PV still references it is forbidden.
+
+## `dedicated`
+
+Each PVC gets its own Deployment, ClusterIP Service, PDB, and NetworkPolicy. The policy allows NFS traffic from node InternalIPs and Node pod CIDRs because legitimate kubelet mount sources differ by dataplane. This is exposure reduction, not portable pod authorization: arbitrary pods can share an allowed source identity after Service NAT, while another placement can block a legitimate cross-node mount. Dedicated resources are deleted with their PVC/PV lifecycle.
+
+Use dedicated mode when a separate server failure domain and export are worth the additional pod and memory cost. It is still local, non-replicated storage and is not safe for hostile multi-tenancy.
+
+Example StorageClass:
+
+```yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: local-rwx-dedicated
+provisioner: local-rwx.p10node.io/provisioner
+parameters:
+  mode: dedicated
+  path: /var/lib/local-rwx
+  minFreeBytes: 1Gi
+  dirMode: "0777"
+mountOptions: [nfsvers=4.1, hard, noatime, nodiratime]
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+```
+
+## `hostpath`
+
+`local-rwx-hostpath` is RWO and `WaitForFirstConsumer`. Kubernetes schedules the consumer first; the provisioner honors `volume.kubernetes.io/selected-node`, creates the directory there, and writes matching PV node affinity. Scheduler-selected tainted nodes are accepted because the consumer already proved it tolerates that node.
+
+Use one `volumeClaimTemplate` per database replica. Do not share one hostpath PVC between replicas.
+
+## Mount options and free-space floor
+
+NFS mount options are copied from the StorageClass into the immutable PV when it is provisioned. Changing a StorageClass does not mutate existing PVs. An empty list falls back to:
+
+`nfsvers=4.1,hard,noatime,nodiratime`
+
+Custom lists must explicitly retain NFSv4.1, hard-failure semantics, and TCP. `soft`, `softerr`, NFSv3/other minor versions, missing `hard`, and UDP are rejected with an actionable `UnsafeMountOptions` Event before an endpoint or immutable PV is created. `nconnect=4` is an opt-in for operators who have verified support on every eligible client kernel (Linux 5.3 or a suitable distro backport); it is not a zero-config default because Kubernetes cannot safely fall back after PV creation.
+
+The node agent atomically reports `local-rwx.p10node.io/free-bytes`, `free-bytes-path`, and `free-bytes-observed-at`. Provisioning fails closed unless the report is no more than two minutes old, names the exact StorageClass backing path, and has at least `minFreeBytes` (default `1Gi`). Configure Helm `agent.storagePath` to the same absolute path before using a custom StorageClass `path`. Set a Kubernetes quantity such as `10Gi`; use `0` only if intentionally disabling the entire telemetry/floor check.
+
+## Ownership, permissions, and `fsGroup`
+
+`dirMode` defaults to `0777`. Optional decimal `uid` and `gid` StorageClass parameters set the backing directory owner at creation time. These values are fixed for a PV.
+
+Kubelet cannot reliably apply recursive `fsGroup` ownership changes through this NFS export, especially with root squashing. Treat `fsGroup` as an application-level mount identity hint, not a directory-provisioning mechanism. For deterministic ownership, use `uid`/`gid`, or initialize permissions from a trusted workload identity that is permitted by the export.
+
+## Effective privileges
+
+- Controller: non-root pod security context, RuntimeDefault seccomp, drops all Linux capabilities, no hostPath.
+- Node agent: non-privileged, no privilege escalation, RuntimeDefault seccomp, drops all capabilities; read-only host `/` and explicit read-only host `/proc` mounts for preflight and free-space reporting.
+- NFS server: `privileged: false`, `allowPrivilegeEscalation: false`, RuntimeDefault seccomp, and no `CAP_SYS_ADMIN`. It requests the OCI/containerd default bounding baseline plus `DAC_READ_SEARCH` and `SYS_RESOURCE` (`CapBnd=00000000a90425ff`). After initialization Ganesha drops `SYS_RESOURCE`, leaving `CapEff=00000000a80425ff`; the e2e suite checks both masks. `SETGID` from the baseline is required by Ganesha's `set_threadgroups` path; M0 proved that blindly dropping all defaults breaks the VFS FSAL. A non-containerd runtime can define a different baseline, so verify `/proc/1/status` there rather than copying these masks. hostPath is required for data and recovery state.
+
+The server namespace therefore has a Pod Security `privileged` exemption, but the container itself is not privileged.

@@ -1,0 +1,18 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: local-rwx-agent
+  namespace: local-rwx-server
+  labels:
+    app.kubernetes.io/part-of: local-rwx
+spec:
+  namespaceSelector:
+    matchNames:
+    - local-rwx-server
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: local-rwx-agent
+  endpoints:
+  - port: metrics
+    path: /metrics
+    interval: 30s

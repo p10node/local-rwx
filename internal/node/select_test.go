@@ -1,7 +1,10 @@
 package node
 
 import (
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -44,12 +47,72 @@ func TestSelectFallsBackToLeastUsedSchedulableReadyNode(t *testing.T) {
 
 func TestSelectUsesReportedFreeSpaceToBreakEqualVolumeCounts(t *testing.T) {
 	low := readyNode("low", nil)
-	low.Annotations = map[string]string{FreeBytesAnnotation: "1024"}
+	low.Annotations[FreeBytesAnnotation] = "2147483648"
 	high := readyNode("high", nil)
-	high.Annotations = map[string]string{FreeBytesAnnotation: "4096"}
+	high.Annotations[FreeBytesAnnotation] = "4294967296"
 	got, err := Select([]corev1.Node{low, high}, &corev1.PersistentVolumeClaim{}, nil, map[string]int{"low": 1, "high": 1})
 	if err != nil || got.Name != "high" {
 		t.Fatalf("Select() = %v, %v; want node with more reported free space", got.Name, err)
+	}
+}
+
+func TestSelectRejectsNodesBelowMinimumFreeSpace(t *testing.T) {
+	low := readyNode("low", nil)
+	low.Annotations[FreeBytesAnnotation] = "1024"
+	_, err := Select([]corev1.Node{low}, &corev1.PersistentVolumeClaim{}, map[string]string{"minFreeBytes": "2048"}, nil)
+	if err == nil || err.Error() != "no eligible storage node reports at least 2048 free bytes; free disk space, lower StorageClass parameter minFreeBytes, or repair the local-rwx agent" {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestSelectFailsClosedWhenFreeSpaceIsUnreported(t *testing.T) {
+	node := readyNode("unknown", nil)
+	delete(node.Annotations, FreeBytesAnnotation)
+	_, err := Select([]corev1.Node{node}, &corev1.PersistentVolumeClaim{}, map[string]string{"minFreeBytes": "1"}, nil)
+	if err == nil || !strings.Contains(err.Error(), "repair the local-rwx agent") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestSelectFailsClosedOnStaleFutureOrWrongPathFreeSpaceReports(t *testing.T) {
+	tests := []struct {
+		name        string
+		annotations map[string]string
+		parameters  map[string]string
+		want        string
+	}{
+		{name: "stale", annotations: freeSpaceAnnotations(1<<40, time.Now().Add(-3*time.Minute), "/var/lib/local-rwx"), want: "stale"},
+		{name: "future", annotations: freeSpaceAnnotations(1<<40, time.Now().Add(time.Hour), "/var/lib/local-rwx"), want: "future"},
+		{name: "wrong path", annotations: freeSpaceAnnotations(1<<40, time.Now(), "/var/lib/local-rwx"), parameters: map[string]string{"path": "/mnt/data"}, want: "/mnt/data"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			node := readyNode("worker", nil)
+			node.Annotations = tt.annotations
+			_, err := Select([]corev1.Node{node}, &corev1.PersistentVolumeClaim{}, tt.parameters, nil)
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("Select() error=%v, want fail-closed message containing %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestSelectAllowsExplicitFreeSpaceFloorOptOutWithoutTelemetry(t *testing.T) {
+	node := readyNode("worker", nil)
+	node.Annotations = nil
+	got, err := Select([]corev1.Node{node}, &corev1.PersistentVolumeClaim{}, map[string]string{"minFreeBytes": "0", "path": "/mnt/unreported"}, nil)
+	if err != nil || got.Name != "worker" {
+		t.Fatalf("Select() = %q, %v; want explicit minFreeBytes=0 opt-out", got.Name, err)
+	}
+}
+
+func TestSelectHonorsSchedulerSelectedTaintedNode(t *testing.T) {
+	selected := readyNode("selected", nil)
+	selected.Spec.Taints = []corev1.Taint{{Key: "dedicated", Effect: corev1.TaintEffectNoSchedule}}
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{"volume.kubernetes.io/selected-node": "selected"}}}
+	got, err := Select([]corev1.Node{selected}, pvc, map[string]string{"minFreeBytes": "1"}, nil)
+	if err != nil || got.Name != "selected" {
+		t.Fatalf("Select() = %q, %v; want scheduler-selected tainted node", got.Name, err)
 	}
 }
 
@@ -73,11 +136,28 @@ func TestSelectExcludesNodesWithUntoleratedNoScheduleTaints(t *testing.T) {
 
 func TestSelectRejectsMissingExplicitNodeWithActionableMessage(t *testing.T) {
 	_, err := Select([]corev1.Node{readyNode("a", nil)}, &corev1.PersistentVolumeClaim{}, map[string]string{"nodeName": "missing"}, nil)
-	if err == nil || err.Error() != `requested node "missing" does not exist; set StorageClass parameter nodeName or PVC annotation local-rwx.p10node.io/node to a schedulable Ready node` {
+	if err == nil || err.Error() != `requested node "missing" does not exist; set StorageClass parameter nodeName or PVC annotation local-rwx.p10node.io/node to an existing node` {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestSelectReportsExplicitNodeBelowFreeSpaceFloor(t *testing.T) {
+	node := readyNode("full", nil)
+	node.Annotations[FreeBytesAnnotation] = "1024"
+	_, err := Select([]corev1.Node{node}, &corev1.PersistentVolumeClaim{}, map[string]string{"nodeName": "full", "minFreeBytes": "2Ki"}, nil)
+	if err == nil || !strings.Contains(err.Error(), "reports 1024 free bytes") || !strings.Contains(err.Error(), "minFreeBytes 2048") {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
 
 func readyNode(name string, labels map[string]string) corev1.Node {
-	return corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}, Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}}}
+	return corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels, Annotations: freeSpaceAnnotations(10737418240, time.Now(), "/var/lib/local-rwx")}, Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}}}
+}
+
+func freeSpaceAnnotations(bytes uint64, observedAt time.Time, path string) map[string]string {
+	return map[string]string{
+		FreeBytesAnnotation:           strconv.FormatUint(bytes, 10),
+		FreeBytesObservedAtAnnotation: observedAt.UTC().Format(time.RFC3339Nano),
+		FreeBytesPathAnnotation:       path,
+	}
 }

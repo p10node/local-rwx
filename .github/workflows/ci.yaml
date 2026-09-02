@@ -17,6 +17,10 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.12.2
+          args: ./...
       - uses: azure/setup-helm@v4
         with:
           version: v3.18.4
@@ -28,10 +32,8 @@ jobs:
         run: go test ./...
       - name: Build
         run: make build
-      - name: Generated manifest is current
-        run: |
-          make generate
-          git diff --exit-code -- deploy/manifest/local-rwx.yaml
+      - name: Generated install artifacts are current
+        run: make verify
 
   packaging:
     runs-on: ubuntu-latest
@@ -53,6 +55,13 @@ jobs:
           version: v0.33.0
       - name: Helm lint
         run: helm lint charts/local-rwx
+      - name: Reject Kubernetes below the supported minimum
+        run: |
+          if helm template local-rwx charts/local-rwx --kube-version v1.34.0 >/tmp/unsupported.yaml 2>/tmp/unsupported.err; then
+            echo "chart accepted unsupported Kubernetes v1.34.0" >&2
+            exit 1
+          fi
+          grep -F 'requires kubeVersion' /tmp/unsupported.err
       - name: Helm and manifest equivalence
         run: go test ./test/packaging -run TestHelmDefaultsMatchGeneratedManifest -v
       - name: Render kustomize install paths
@@ -71,6 +80,10 @@ jobs:
 
   e2e:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        kubernetes: [v1.35.0, v1.36.0, v1.37.0]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -82,3 +95,30 @@ jobs:
           install_only: true
           version: v0.33.0
       - run: make e2e
+        env:
+          LOCAL_RWX_E2E_NODE_IMAGE: kindest/node:${{ matrix.kubernetes }}
+
+  packaging-acceptance:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [manifest, helm, kustomize, upgrade]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Upgrade builds the pinned v0.1.0 source because no v0.1.0 GHCR
+          # image was published.
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.18.4
+      - uses: helm/kind-action@v1
+        with:
+          install_only: true
+          version: v0.33.0
+      - run: ./test/packaging/acceptance.sh "${{ matrix.scenario }}"

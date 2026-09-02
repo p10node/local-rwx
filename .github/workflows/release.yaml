@@ -10,7 +10,43 @@ permissions:
   id-token: write
 
 jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.12.2
+          args: ./...
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.18.4
+      - uses: helm/kind-action@v1
+        with:
+          install_only: true
+          version: v0.33.0
+      - name: Static and generated-artifact gates
+        run: |
+          go vet ./...
+          make test
+          make build
+          make verify
+          helm lint charts/local-rwx
+      - name: Packaging acceptance
+        run: make packaging-acceptance
+      - name: Lifecycle and security acceptance
+        run: make e2e
+
   release:
+    needs: preflight
     runs-on: ubuntu-latest
     env:
       CONTROLLER_IMAGE: ghcr.io/p10node/local-rwx-controller
@@ -30,6 +66,13 @@ jobs:
         with:
           version: v3.18.4
       - uses: sigstore/cosign-installer@v3.9.2
+      - name: Validate release version and generated manifest
+        run: |
+          set -euo pipefail
+          chart_version=$(helm show chart charts/local-rwx | awk '$1 == "version:" {print $2}')
+          test "$GITHUB_REF_NAME" = "v$chart_version"
+          make generate
+          git diff --exit-code -- deploy/manifest/local-rwx.yaml
       - name: Log in to GHCR
         uses: docker/login-action@v3
         with:

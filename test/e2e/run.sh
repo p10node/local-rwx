@@ -2,15 +2,15 @@
 set -euo pipefail
 
 cluster=${LOCAL_RWX_E2E_CLUSTER:-local-rwx-e2e}
-node_image=${LOCAL_RWX_E2E_NODE_IMAGE:-}
+node_image=${LOCAL_RWX_E2E_NODE_IMAGE:-kindest/node:v1.35.0}
 context=kind-$cluster
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 results=${LOCAL_RWX_E2E_RESULTS:-$root/.tmp/e2e}
 server_ns=local-rwx-server
 controller_ns=local-rwx-system
 test_ns=local-rwx-e2e
-controller_image=ghcr.io/p10node/local-rwx-controller:v0.1.0
-server_image=ghcr.io/p10node/local-rwx-server:v0.1.0
+controller_image=ghcr.io/p10node/local-rwx-controller:v0.3.0
+server_image=ghcr.io/p10node/local-rwx-server:v0.3.0
 tools_image=local-rwx-tools:e2e
 mkdir -p "$results"
 exec > >(tee "$results/run.log") 2>&1
@@ -33,13 +33,9 @@ PY
 cleanup() (
   set +e
   if kind get clusters 2>/dev/null | grep -Fxq "$cluster"; then
-    with_timeout 120 kubectl --context "$context" -n "$test_ns" delete pod --all --ignore-not-found --wait=true >/dev/null 2>&1
-    kubectl --context "$context" -n "$server_ns" get service -o name 2>/dev/null | while read -r resource; do
-      kubectl --context "$context" -n "$server_ns" patch "$resource" --type=merge -p='{"metadata":{"finalizers":[]}}' >/dev/null 2>&1
-    done
-    kubectl --context "$context" -n "$server_ns" get deployment -o name 2>/dev/null | while read -r resource; do
-      kubectl --context "$context" -n "$server_ns" patch "$resource" --type=merge -p='{"metadata":{"finalizers":[]}}' >/dev/null 2>&1
-    done
+    if kubectl --context "$context" get namespace "$test_ns" >/dev/null 2>&1; then
+      kubectl --context "$context" delete namespace "$test_ns" --wait=true --timeout=180s >/dev/null 2>&1
+    fi
     kind delete cluster --name "$cluster"
   fi
 )
@@ -134,8 +130,19 @@ if [ -n "$node_image" ]; then
   kind_create+=(--image "$node_image")
 fi
 "${kind_create[@]}"
+calico_manifest="$results/calico-v3.31.6.yaml"
+curl -fsSL https://raw.githubusercontent.com/projectcalico/calico/v3.31.6/manifests/calico.yaml -o "$calico_manifest"
+python3 - "$calico_manifest" <<'PY'
+import hashlib, pathlib, sys
+actual = hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest()
+expected = "34012557637766d4367f0e7d2ea8b6507fca6df68e08b87fcdcd527f689e2637"
+assert actual == expected, f"Calico manifest checksum {actual} != {expected}"
+PY
+kubectl --context "$context" apply -f "$calico_manifest"
+kubectl --context "$context" -n kube-system rollout status daemonset/calico-node --timeout=600s
+kubectl --context "$context" -n kube-system rollout status deployment/calico-kube-controllers --timeout=600s
 kind load docker-image --name "$cluster" "$controller_image" "$server_image" "$tools_image"
-for node in "$cluster-worker" "$cluster-worker2"; do
+for node in "$cluster-control-plane" "$cluster-worker" "$cluster-worker2"; do
   installed=false
   if docker exec "$node" test -x /sbin/mount.nfs || docker exec "$node" test -x /usr/sbin/mount.nfs; then
     installed=true
@@ -156,7 +163,22 @@ kubectl --context "$context" wait nodes --all --for=condition=Ready --timeout=12
 
 printf '\n== zero-config install ==\n'
 kubectl --context "$context" apply -f "$root/deploy/manifest/local-rwx.yaml"
+kubectl --context "$context" -n "$controller_ns" patch deployment local-rwx-controller --type=json -p='[
+  {"op":"replace","path":"/spec/template/spec/containers/0/args/2","value":"--shared-server-gc-grace=10s"},
+  {"op":"replace","path":"/spec/template/spec/containers/0/args/3","value":"--shared-server-gc-interval=2s"}
+]'
 kubectl --context "$context" -n "$controller_ns" rollout status deployment/local-rwx-controller --timeout=180s
+kubectl --context "$context" -n "$server_ns" rollout status daemonset/local-rwx-agent --timeout=180s
+[ "$(kubectl --context "$context" get storageclass local-rwx-hostpath -o jsonpath='{.volumeBindingMode}')" = "WaitForFirstConsumer" ] || fail "hostpath StorageClass is not WaitForFirstConsumer"
+for node in "$cluster-control-plane" "$cluster-worker" "$cluster-worker2"; do
+  deadline=$((SECONDS + 60))
+  until [ -n "$(kubectl --context "$context" get node "$node" -o jsonpath='{.metadata.annotations.local-rwx\.p10node\.io/free-bytes}')" ] &&
+    [ "$(kubectl --context "$context" get node "$node" -o jsonpath='{.metadata.annotations.local-rwx\.p10node\.io/free-bytes-path}')" = "/var/lib/local-rwx" ] &&
+    [ -n "$(kubectl --context "$context" get node "$node" -o jsonpath='{.metadata.annotations.local-rwx\.p10node\.io/free-bytes-observed-at}')" ]; do
+    (( SECONDS < deadline )) || fail "agent did not publish a complete free-space lease for $node"
+    sleep 1
+  done
+done
 [ "$(kubectl --context "$context" -n "$controller_ns" get deployment local-rwx-controller -o jsonpath='{.spec.strategy.type}')" = "Recreate" ] || fail "controller rollout strategy can deadlock leader-gated readiness"
 kubectl --context "$context" create namespace "$test_ns"
 pass "one generated manifest installs the controller and default StorageClass"
@@ -180,6 +202,170 @@ read_value=$(kubectl --context "$context" -n "$test_ns" exec consumer-b -- cat /
 [ "$read_value" = "$run_value" ] || fail "consumer B read $read_value instead of $run_value"
 pass "RWX PVC binds and consumers on different workers share data through the Service ClusterIP"
 
+printf '\n== hostpath StatefulSet uses WFFC and per-PV node affinity ==\n'
+apply_claim hostpath-wffc-probe local-rwx-hostpath
+sleep 5
+[ "$(kubectl --context "$context" -n "$test_ns" get pvc hostpath-wffc-probe -o jsonpath='{.status.phase}')" = "Pending" ] || fail "unconsumed hostpath PVC did not remain Pending"
+[ -z "$(kubectl --context "$context" -n "$test_ns" get pvc hostpath-wffc-probe -o jsonpath='{.spec.volumeName}')" ] || fail "unconsumed hostpath PVC was bound before a pod was scheduled"
+kubectl --context "$context" -n "$test_ns" delete pvc hostpath-wffc-probe --wait=true
+kubectl --context "$context" -n "$test_ns" apply -f - <<EOF
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: hostpath}
+spec:
+  serviceName: hostpath
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector: {matchLabels: {app: hostpath}}
+  template:
+    metadata: {labels: {app: hostpath}}
+    spec:
+      containers:
+      - name: shell
+        image: $tools_image
+        imagePullPolicy: IfNotPresent
+        command: ["/bin/sh", "-c", "echo \$HOSTNAME > /data/owner && sleep 3600"]
+        volumeMounts: [{name: data, mountPath: /data}]
+  volumeClaimTemplates:
+  - metadata: {name: data, labels: {app: hostpath}}
+    spec:
+      accessModes: [ReadWriteOnce]
+      storageClassName: local-rwx-hostpath
+      resources: {requests: {storage: 64Mi}}
+EOF
+kubectl --context "$context" -n "$test_ns" rollout status statefulset/hostpath --timeout=240s
+kubectl --context "$context" -n "$test_ns" get pod -l app=hostpath -o json > "$results/hostpath-pods.json"
+kubectl --context "$context" -n "$test_ns" get pvc -l app=hostpath -o json > "$results/hostpath-pvcs.json"
+kubectl --context "$context" get pv -o json > "$results/hostpath-pvs.json"
+python3 - "$results/hostpath-pods.json" "$results/hostpath-pvcs.json" "$results/hostpath-pvs.json" <<'PY'
+import json, sys
+pods = {p["metadata"]["name"]: p for p in json.load(open(sys.argv[1]))["items"]}
+pvcs = json.load(open(sys.argv[2]))["items"]
+pvs = {p["metadata"]["name"]: p for p in json.load(open(sys.argv[3]))["items"]}
+assert len(pods) == len(pvcs) == 3, (pods.keys(), [p["metadata"]["name"] for p in pvcs])
+assert len({p["spec"]["volumeName"] for p in pvcs}) == 3
+for pvc in pvcs:
+    ordinal = pvc["metadata"]["name"].rsplit("-", 1)[1]
+    pod = pods[f"hostpath-{ordinal}"]
+    pv = pvs[pvc["spec"]["volumeName"]]
+    values = pv["spec"]["nodeAffinity"]["required"]["nodeSelectorTerms"][0]["matchExpressions"][0]["values"]
+    assert values == [pod["spec"]["nodeName"]], (pvc["metadata"]["name"], values, pod["spec"]["nodeName"])
+    assert "hostPath" in pv["spec"]
+PY
+pass "three hostpath StatefulSet claims get separate WFFC PVs with consumer-node affinity"
+
+printf '\n== dedicated endpoint isolation and cleanup ==\n'
+kubectl --context "$context" apply -f - <<'EOF'
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {name: local-rwx-dedicated}
+provisioner: local-rwx.p10node.io/provisioner
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+parameters:
+  mode: dedicated
+  path: /var/lib/local-rwx
+  archiveOnDelete: "true"
+  rootSquash: "true"
+  minFreeBytes: 1Gi
+mountOptions: [nfsvers=4.1, hard, noatime, nodiratime]
+EOF
+dedicated_isolation_ok=true
+apply_claim dedicated local-rwx-dedicated
+dedicated_uid=$(kubectl --context "$context" -n "$test_ns" get pvc dedicated -o jsonpath='{.metadata.uid}')
+dedicated_pv="pvc-$dedicated_uid"
+dedicated_name="local-rwx-ded-$dedicated_pv"
+dedicated_race_probe=dedicated-race-probe
+kubectl --context "$context" -n "$test_ns" run "$dedicated_race_probe" --image="$tools_image" --restart=Never --command -- sh -c "while :; do nc -z -w 1 '$dedicated_name.$server_ns.svc' 2049 && touch /tmp/policy-bypass; sleep 0.2; done"
+kubectl --context "$context" -n "$test_ns" wait pod/"$dedicated_race_probe" --for=condition=Ready --timeout=120s
+wait_pvc_bound dedicated
+[ "$(kubectl --context "$context" -n "$test_ns" get pvc dedicated -o jsonpath='{.spec.volumeName}')" = "$dedicated_pv" ]
+kubectl --context "$context" -n "$server_ns" rollout status deployment/"$dedicated_name" --timeout=180s
+dedicated_ip=$(kubectl --context "$context" -n "$server_ns" get service "$dedicated_name" -o jsonpath='{.spec.clusterIP}')
+[ -n "$dedicated_ip" ]
+dedicated_server_pod=$(kubectl --context "$context" -n "$server_ns" get pod -l "local-rwx.p10node.io/server=$dedicated_name" -o jsonpath='{.items[0].metadata.name}')
+dedicated_server_ip=$(kubectl --context "$context" -n "$server_ns" get pod "$dedicated_server_pod" -o jsonpath='{.status.podIP}')
+dedicated_server_node=$(kubectl --context "$context" -n "$server_ns" get pod "$dedicated_server_pod" -o jsonpath='{.spec.nodeName}')
+[ -n "$dedicated_server_ip" ]
+kubectl --context "$context" -n "$server_ns" get networkpolicy "$dedicated_name" -o yaml > "$results/$dedicated_name-networkpolicy.yaml"
+apply_consumer dedicated-consumer dedicated "$cluster-worker"
+kubectl --context "$context" -n "$test_ns" wait pod/dedicated-consumer --for=condition=Ready --timeout=180s
+kubectl --context "$context" -n "$test_ns" exec dedicated-consumer -- sh -c 'echo dedicated-ok > /data/value && grep -Fx dedicated-ok /data/value'
+if kubectl --context "$context" -n "$test_ns" exec "$dedicated_race_probe" -- test -e /tmp/policy-bypass; then
+  printf 'FAIL: outsider reached dedicated NFS during endpoint startup\n' >&2
+  dedicated_isolation_ok=false
+fi
+
+dedicated_probe_pods=("$dedicated_race_probe" dedicated-consumer)
+for node in "$cluster-control-plane" "$cluster-worker" "$cluster-worker2"; do
+  probe="dedicated-outsider-${node##*-}"
+  kubectl --context "$context" -n "$test_ns" run "$probe" --image="$tools_image" --restart=Never --overrides="{\"apiVersion\":\"v1\",\"spec\":{\"nodeName\":\"$node\"}}" --command -- sh -c 'sleep 3600'
+  kubectl --context "$context" -n "$test_ns" wait pod/"$probe" --for=condition=Ready --timeout=120s
+  dedicated_probe_pods+=("$probe")
+done
+
+direct_deadline=$((SECONDS + 60))
+while :; do
+  direct_ready=true
+  for probe in "${dedicated_probe_pods[@]}"; do
+    if kubectl --context "$context" -n "$test_ns" exec "$probe" -- sh -c "nc -z -w 1 '$dedicated_server_ip' 2049"; then
+      direct_ready=false
+    fi
+  done
+  $direct_ready && break
+  if (( SECONDS >= direct_deadline )); then
+    printf 'FAIL: direct PodIP policy did not converge for every adversarial probe\n' >&2
+    dedicated_isolation_ok=false
+    break
+  fi
+  sleep 1
+done
+
+service_deadline=$((SECONDS + 60))
+while (( SECONDS < service_deadline )); do
+  for probe in "${dedicated_probe_pods[@]}"; do
+    if kubectl --context "$context" -n "$test_ns" exec "$probe" -- sh -c "nc -z -w 1 '$dedicated_server_ip' 2049 || nc -z -w 1 '$dedicated_ip' 2049"; then
+      printf 'FAIL: pod %s reached dedicated NFS over PodIP or ClusterIP (server_node=%s)\n' "$probe" "$dedicated_server_node" >&2
+      dedicated_isolation_ok=false
+      break 2
+    fi
+  done
+  sleep 1
+done
+kubectl --context "$context" -n "$test_ns" exec dedicated-consumer -- grep -Fx dedicated-ok /data/value
+if $dedicated_isolation_ok; then
+  pass "dedicated mount remains usable while startup, same-consumer and all-node PodIP/ClusterIP probes are denied"
+fi
+kubectl --context "$context" -n "$test_ns" delete pod "${dedicated_probe_pods[@]}" --wait=true
+kubectl --context "$context" -n "$test_ns" delete pvc dedicated --wait=true
+wait_pv_deleted "$dedicated_pv"
+dedicated_deadline=$((SECONDS + 120))
+while kubectl --context "$context" -n "$server_ns" get deployment "$dedicated_name" >/dev/null 2>&1 || kubectl --context "$context" -n "$server_ns" get service "$dedicated_name" >/dev/null 2>&1 || kubectl --context "$context" -n "$server_ns" get networkpolicy "$dedicated_name" >/dev/null 2>&1 || kubectl --context "$context" -n "$server_ns" get pdb "$dedicated_name" >/dev/null 2>&1; do
+  (( SECONDS < dedicated_deadline )) || fail "dedicated resources survived PVC deletion"
+  sleep 2
+done
+pass "dedicated resources are removed after the PVC and PV are deleted"
+
+printf '\n== database label warning remains advisory ==\n'
+kubectl --context "$context" -n "$test_ns" apply -f - <<'EOF'
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: database-hint
+  labels: {app.kubernetes.io/name: postgresql}
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: local-rwx
+  resources: {requests: {storage: 64Mi}}
+EOF
+wait_pvc_bound database-hint
+event_deadline=$((SECONDS + 60))
+until kubectl --context "$context" -n "$test_ns" get events --field-selector involvedObject.name=database-hint -o json | python3 -c 'import json,sys; assert any(e.get("reason")=="DatabaseOnNFS" and e.get("type")=="Warning" for e in json.load(sys.stdin)["items"])' >/dev/null 2>&1; do
+  (( SECONDS < event_deadline )) || fail "database-label Warning Event was not emitted"
+  sleep 1
+done
+pass "database label emits a Warning Event and provisioning still succeeds"
+
 printf '\n== server restart without ESTALE or consumer restart ==\n'
 uid_a=$(kubectl --context "$context" -n "$test_ns" get pod consumer-a -o jsonpath='{.metadata.uid}')
 uid_b=$(kubectl --context "$context" -n "$test_ns" get pod consumer-b -o jsonpath='{.metadata.uid}')
@@ -187,6 +373,12 @@ restart_a=$(kubectl --context "$context" -n "$test_ns" get pod consumer-a -o jso
 restart_b=$(kubectl --context "$context" -n "$test_ns" get pod consumer-b -o jsonpath='{.status.containerStatuses[0].restartCount}')
 server_name="local-rwx-$data_node"
 old_server_pod=$(kubectl --context "$context" -n "$server_ns" get pod -l "local-rwx.p10node.io/server=$server_name" -o jsonpath='{.items[0].metadata.name}')
+cap_status=$(kubectl --context "$context" -n "$server_ns" exec "$old_server_pod" -- cat /proc/1/status)
+cap_eff=$(printf '%s\n' "$cap_status" | awk '$1 == "CapEff:" {print $2}')
+cap_bnd=$(printf '%s\n' "$cap_status" | awk '$1 == "CapBnd:" {print $2}')
+[ "$cap_bnd" = "00000000a90425ff" ] || fail "unexpected Ganesha CapBnd=$cap_bnd; expected containerd baseline plus DAC_READ_SEARCH and SYS_RESOURCE"
+[ "$cap_eff" = "00000000a80425ff" ] || fail "unexpected post-init Ganesha CapEff=$cap_eff; expected SYS_RESOURCE to be dropped after startup"
+pass "Ganesha bounding set has the two requested additions; post-init effective set drops SYS_RESOURCE and has no SYS_ADMIN"
 kubectl --context "$context" -n "$server_ns" delete pod "$old_server_pod" --wait=true
 kubectl --context "$context" -n "$server_ns" rollout status deployment/"$server_name" --timeout=180s
 restart_read=$(with_timeout 120 kubectl --context "$context" -n "$test_ns" exec consumer-b -- cat /data/shared.txt)
@@ -304,4 +496,146 @@ kubectl --context "$context" -n "$test_ns" wait pod/recovered --for=condition=Re
 kubectl --context "$context" -n "$test_ns" exec recovered -- sh -c 'echo recovered-endpoint > /data/recovery.txt && grep -Fx recovered-endpoint /data/recovery.txt'
 pass "--recover recreates the deleted Service at the PV-recorded ClusterIP and restores mounts"
 
+printf '\n== quiet NFSv4-only server logs ==\n'
+server_logs=$(kubectl --context "$context" -n "$server_ns" logs deployment/"$protected_service" --tail=-1)
+if printf '%s\n' "$server_logs" | grep -Eiq 'dbus_bus_get failed|DBUS not initialized|no usable keytab|gssd_refresh_krb5|Cannot acquire credentials for principal nfs|getclnthandle: RPC: Unknown host|Cannot register NFS V4'; then
+  printf '%s\n' "$server_logs" > "$results/ganesha-noise.log"
+  fail "Ganesha emitted D-Bus, Kerberos, or rpcbind noise; see $results/ganesha-noise.log"
+fi
+if kubectl --context "$context" -n "$server_ns" exec deployment/"$protected_service" -- sh -c "grep -hE ':[0]*006[Ff] ' /proc/net/tcp /proc/net/tcp6 /proc/net/udp /proc/net/udp6"; then
+  fail "server pod exposes unused rpcbind port 111"
+fi
+pass "real server pod has no optional-integration failure noise and does not expose rpcbind port 111"
+
+printf '\n== idle shared-server GC preserves live server then removes idle resources ==\n'
+kubectl --context "$context" -n "$test_ns" delete pod recovered --wait=true
+kubectl --context "$context" -n "$test_ns" delete pvc blocked database-hint --wait=true
+sleep 14
+kubectl --context "$context" -n "$server_ns" get deployment "$protected_service" >/dev/null || fail "GC removed shared server while restart PV remained"
+kubectl --context "$context" -n "$server_ns" get service "$protected_service" >/dev/null || fail "GC removed shared Service while restart PV remained"
+kubectl --context "$context" -n "$server_ns" get pdb "$protected_service" >/dev/null || fail "GC removed shared PDB while restart PV remained"
+pass "idle-server GC does not fire while one PV remains"
+kubectl --context "$context" -n "$test_ns" delete pvc restart --wait=true
+wait_pv_deleted "$restart_pv"
+gc_deadline=$((SECONDS + 120))
+while kubectl --context "$context" -n "$server_ns" get deployment "$protected_service" >/dev/null 2>&1 || kubectl --context "$context" -n "$server_ns" get service "$protected_service" >/dev/null 2>&1 || kubectl --context "$context" -n "$server_ns" get pdb "$protected_service" >/dev/null 2>&1; do
+  (( SECONDS < gc_deadline )) || fail "GC did not remove idle shared Deployment, Service, and PDB"
+  sleep 2
+done
+pass "idle-server GC removes Deployment, Service and PDB after the last PV is gone"
+
+printf '\n== runbook inventory and local-path no-copy migration commands ==\n'
+kubectl --context "$context" get sc >/dev/null
+kubectl --context "$context" get pv -o wide >/dev/null
+kubectl --context "$context" get pvc -A -o wide >/dev/null
+kubectl --context "$context" get nodes -L local-rwx.p10node.io/storage >/dev/null
+migration_node="$cluster-worker"
+kubectl --context "$context" apply -f - <<EOF
+apiVersion: v1
+kind: PersistentVolume
+metadata: {name: migration-source}
+spec:
+  capacity: {storage: 64Mi}
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: migration-source
+  hostPath: {path: /var/lib/local-rwx/migration-adoption, type: DirectoryOrCreate}
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+      - matchExpressions:
+        - {key: kubernetes.io/hostname, operator: In, values: [$migration_node]}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: migration-source, namespace: $test_ns}
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: migration-source
+  volumeName: migration-source
+  resources: {requests: {storage: 64Mi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: my-deployment, namespace: $test_ns}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: migration-source}}
+  template:
+    metadata: {labels: {app: migration-source}}
+    spec:
+      containers:
+      - name: writer
+        image: $tools_image
+        imagePullPolicy: IfNotPresent
+        command: ["/bin/sh", "-c", "echo migration-preserved > /data/value && sleep 3600"]
+        volumeMounts: [{name: data, mountPath: /data}]
+      volumes:
+      - name: data
+        persistentVolumeClaim: {claimName: migration-source}
+EOF
+kubectl --context "$context" -n "$test_ns" rollout status deployment/my-deployment --timeout=180s
+CLAIM_NAMESPACE=$test_ns
+CLAIM_NAME=migration-source
+WORKLOAD=my-deployment
+SOURCE_PV=$(kubectl --context "$context" -n "$CLAIM_NAMESPACE" get pvc "$CLAIM_NAME" -o jsonpath='{.spec.volumeName}')
+kubectl --context "$context" patch pv "$SOURCE_PV" -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+kubectl --context "$context" -n "$CLAIM_NAMESPACE" scale deployment/"$WORKLOAD" --replicas=0
+kubectl --context "$context" -n "$CLAIM_NAMESPACE" rollout status deployment/"$WORKLOAD" --timeout=120s
+kubectl --context "$context" -n "$CLAIM_NAMESPACE" delete pvc "$CLAIM_NAME" --wait=true
+kubectl --context "$context" delete pv "$SOURCE_PV" --wait=true
+kubectl --context "$context" apply -f - <<EOF
+apiVersion: v1
+kind: PersistentVolume
+metadata: {name: migration-replacement}
+spec:
+  capacity: {storage: 64Mi}
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: local-rwx-hostpath
+  hostPath: {path: /var/lib/local-rwx/migration-adoption, type: Directory}
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+      - matchExpressions:
+        - {key: kubernetes.io/hostname, operator: In, values: [$migration_node]}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: migration-replacement, namespace: $test_ns}
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-rwx-hostpath
+  volumeName: migration-replacement
+  resources: {requests: {storage: 64Mi}}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: migration-reader, namespace: $test_ns}
+spec:
+  containers:
+  - name: reader
+    image: $tools_image
+    imagePullPolicy: IfNotPresent
+    command: ["/bin/sh", "-c", "grep -Fx migration-preserved /data/value && sleep 3600"]
+    volumeMounts: [{name: data, mountPath: /data}]
+  volumes:
+  - name: data
+    persistentVolumeClaim: {claimName: migration-replacement}
+EOF
+kubectl --context "$context" -n "$test_ns" wait pod/migration-reader --for=condition=Ready --timeout=180s
+[ "$(kubectl --context "$context" -n "$test_ns" get pod migration-reader -o jsonpath='{.spec.nodeName}')" = "$migration_node" ] || fail "adopted hostpath volume scheduled away from its retained data"
+kubectl --context "$context" -n "$test_ns" exec migration-reader -- grep -Fx migration-preserved /data/value
+pass "documented local-path retain-and-rebind migration preserves data and node affinity"
+kubectl --context "$context" -n "$test_ns" delete pod migration-reader --wait=true
+kubectl --context "$context" -n "$test_ns" delete pvc migration-replacement --wait=true
+kubectl --context "$context" delete pv migration-replacement --wait=true
+docker exec "$migration_node" rm -rf /var/lib/local-rwx/migration-adoption
+
+kubectl --context "$context" -n "$test_ns" delete statefulset hostpath --wait=true
+kubectl --context "$context" -n "$test_ns" delete pvc -l app=hostpath --wait=true
+
+if ! $dedicated_isolation_ok; then
+  fail "Gate D mandatory dedicated NetworkPolicy isolation did not pass"
+fi
 printf '\nALL_E2E_CHECKS_PASS\n'

@@ -78,11 +78,14 @@ Directory-backed volumes have advisory capacity. One PVC can fill the backing fi
 
 ```sh
 kubectl describe node "$DATA_NODE"
+kubectl get node "$DATA_NODE" -o jsonpath='{.metadata.annotations.local-rwx\.p10node\.io/free-bytes}{" bytes path="}{.metadata.annotations.local-rwx\.p10node\.io/free-bytes-path}{" observed="}{.metadata.annotations.local-rwx\.p10node\.io/free-bytes-observed-at}{"\n"}'
 kubectl -n local-rwx-system logs deployment/local-rwx-controller --since=30m
 kubectl get events -A --sort-by=.lastTimestamp | tail -n 50
 ```
 
-Free space by deleting data at the application layer, moving old `archived-*` directories to backup storage, or expanding the filesystem. Do not delete `.local-rwx`, active `shared/pvc-*` directories, or unknown archives merely to clear an alert. Capacity enforcement and automatic low-space refusal are not available until their release gate is proven; monitor the host filesystem independently.
+The node agent exports `local_rwx_agent_free_bytes` and atomically annotates bytes, the measured host path, and observation time. New provisioning fails closed below the StorageClass `minFreeBytes` floor (default `1Gi`), when a report is over two minutes old, or when its path differs from the StorageClass backing path. Helm derives the agent path from the immutable `local-rwx` StorageClass path during upgrades; `minFreeBytes: "0"` is the explicit opt-out. If Prometheus Operator is installed, apply both `deploy/monitoring/servicemonitor.yaml` and `deploy/monitoring/prometheusrule.yaml` for scraping plus low-space, failed-preflight, and missing-report alerts; the missing-report rule also expects kube-state-metrics. These CRD-backed objects are intentionally separate from the zero-config manifest because clusters without those CRDs must still install cleanly.
+
+Free space by deleting data at the application layer, moving old `archived-*` directories to backup storage, or expanding the filesystem. Do not delete `.local-rwx`, active `shared/pvc-*` directories, or unknown archives merely to clear an alert. Requested PVC capacity remains advisory: the floor prevents new placement on an already-full node but does not enforce a per-PVC quota.
 
 ## Server OOMKilled or evicted
 
@@ -96,6 +99,57 @@ kubectl -n local-rwx-server rollout status deployment/"$SERVER" --timeout=180s
 ```
 
 Server pods request resources so they are not BestEffort. Do not add a tight memory limit: an OOMKill interrupts every volume served by that pod. Existing hard-mounted consumers should resume after the same server returns with the persisted FSID and recovery state.
+
+## Upgrade controller and NFS server images
+
+Ordinary PVC provisioning validates an existing server but deliberately does not
+roll it when image values drift. Leadership acquisition after a controller restart
+is the explicit release upgrade boundary: the elected controller validates each
+managed shared and dedicated Service, Deployment, PDB, NetworkPolicy, immutable
+identity, security context, hostPath, affinity, probes, and lifecycle contract
+before changing only the server image. Standby replicas do not reconcile images,
+run GC/recovery, or provision volumes.
+
+1. Stop or quiesce latency-sensitive writers and inventory all endpoints. The
+   controller may initiate multiple Recreate rollouts in one reconciliation, so
+   assume all mounted PVCs can pause concurrently:
+
+   ```sh
+   kubectl -n local-rwx-server get deployment \
+     -l app.kubernetes.io/name=local-rwx-server \
+     -o custom-columns='NAME:.metadata.name,IMAGE:.spec.template.spec.containers[0].image,NODE:.metadata.annotations.local-rwx\.p10node\.io/node'
+   kubectl get pv -o custom-columns='PV:.metadata.name,CLAIM:.spec.claimRef.name,SERVER:.spec.nfs.server,NODE:.metadata.annotations.local-rwx\.p10node\.io/node'
+   ```
+
+2. Upgrade through the same install surface used originally. For Helm, leave
+   both tags empty to use the chart `appVersion`, or set both explicitly:
+
+   ```sh
+   helm upgrade --install local-rwx charts/local-rwx \
+     --namespace local-rwx --create-namespace \
+     --set controller.image.tag=v0.3.0 \
+     --set server.image.tag=v0.3.0
+   ```
+
+   For the generated manifest or a Kustomize overlay, update
+   `charts/local-rwx/Chart.yaml` and run `make generate`; that invocation writes
+   the manifest and byte-identical Kustomize base together. Apply the same
+   selected install surface that was used originally.
+
+3. Verify controller completion, every server image, and mounted I/O before
+   resuming writers:
+
+   ```sh
+   kubectl -n local-rwx-system rollout status deployment/local-rwx-controller --timeout=180s
+   kubectl -n local-rwx-server get deployment \
+     -l app.kubernetes.io/name=local-rwx-server \
+     -o custom-columns='NAME:.metadata.name,IMAGE:.spec.template.spec.containers[0].image,READY:.status.readyReplicas'
+   ```
+
+The controller preflights the complete managed fleet before mutating any image. If
+one endpoint is unsafe, every endpoint is left unchanged and controller startup
+returns failure. Repair drift before retrying; do not strip finalizers or edit a
+live PV endpoint to force progress.
 
 ## `ESTALE` after restart
 
@@ -113,7 +167,7 @@ On the data node, preserve and inspect `$ROOT_PATH/.local-rwx/shared-export-fsid
 
 ## Recover a forcibly deleted immutable Service
 
-The ordinary finalizer should prevent this. If protection was manually removed, stop writers and confirm the recorded ClusterIP is not in use, then run the controller once in recovery mode:
+The ordinary finalizer should prevent this. This automated procedure supports shared endpoints only in v0.3.0. If shared protection was manually removed, stop writers and confirm the recorded ClusterIP is not in use, then run the controller once in recovery mode. For a dedicated endpoint, restore captured resources or migrate/restore data instead of using this command:
 
 ```sh
 kubectl -n local-rwx-system patch deployment local-rwx-controller --type=json \
