@@ -3,7 +3,7 @@ package packaging_test
 import (
 	"bufio"
 	"bytes"
-	"crypto/sha256"
+	"crypto/sha1"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -64,7 +64,7 @@ func TestAcceptanceHarnessIsFailClosedAndPinsRealPreviousRelease(t *testing.T) {
 	for _, required := range []string{
 		"cleanup() (",
 		"*e*) echo \"HARNESS_FAIL_CLOSED_PASS\"",
-		"previous_commit=2a65cb42ece588705390949214af0385d6fdc128",
+		"previous_commit=" + previousReleaseCommit,
 		"helm install local-rwx \"$root/test/packaging/fixtures/chart-v0.1.0\"",
 		"git -C \"$root\" archive \"$previous_commit\"",
 	} {
@@ -79,23 +79,88 @@ func TestAcceptanceHarnessIsFailClosedAndPinsRealPreviousRelease(t *testing.T) {
 	if !strings.Contains(string(chart), "version: 0.1.0") || !strings.Contains(string(chart), "appVersion: \"0.1.0\"") {
 		t.Fatal("vendored N-1 chart fixture is not version/appVersion 0.1.0")
 	}
-	fixtureHashes := map[string]string{
-		".helmignore":            "709d27034fa97901e5c24c80bd13fda1aecfe9e567b00a7dde2f2b0d60d38696",
-		"Chart.yaml":             "06de587540e326aa14a2911173c295292c99cf69e60f570aea655fa80cff399b",
-		"files/install.tpl":      "fecad3f8615f5c7429656a1f0099373e138e8eacb823259c9ac0eadfefefd679",
-		"templates/NOTES.txt":    "18d7b448b6ed783aa7332bcda84c40cb4a9a892f75d9dda5e1b4e0f9c1ed37d3",
-		"templates/install.yaml": "84e6021b6e093c7ea629ec302d2e9a21074db53b453ec42fe5669642d46eeb76",
-		"values.yaml":            "dd38b472ccfc0bb18dbf7212b388ff7d6fa483b864ae99b22825a9e90fde9ae8",
-	}
-	for name, expected := range fixtureHashes {
-		contents, err := os.ReadFile(filepath.Join(root, "test/packaging/fixtures/chart-v0.1.0", name))
+	assertFixtureMatchesHistoricalCommit(t, root)
+}
+
+// previousReleaseCommit is the v0.1.0 source the upgrade scenario installs from.
+const previousReleaseCommit = "2a65cb42ece588705390949214af0385d6fdc128"
+
+// historicalBlobs are the git blob object ids that the tree at
+// previousReleaseCommit references under charts/local-rwx. A blob id is
+// sha1("blob <length>\x00" + content), so recomputing it from a vendored file
+// proves those bytes are exactly that object's bytes even in a shallow clone.
+// Where the commit is reachable the test also proves the tree really references
+// these ids, which is what ties the fixture to that commit rather than to a
+// hash the fixture declared about itself.
+var historicalBlobs = map[string]string{
+	".helmignore":            "0a5311ec3f7d0b48ba8d7f59fae7a26b0cd6defe",
+	"Chart.yaml":             "66af6319eb6e8aae8e4e020a831aad927960be99",
+	"files/install.tpl":      "15a7dedc245d585dbf4e17f67e8b5ab68c6c5239",
+	"templates/NOTES.txt":    "bb4a9f155609a3407a566739a0037b8cc185f016",
+	"templates/install.yaml": "cb332157051907e79f624f49404f956453d1bd9f",
+	"values.yaml":            "eafbb80b974e935d29ca5060b9e3ea669dab1be0",
+}
+
+func assertFixtureMatchesHistoricalCommit(t *testing.T, root string) {
+	t.Helper()
+	fixtureRoot := filepath.Join(root, "test/packaging/fixtures/chart-v0.1.0")
+	for name, want := range historicalBlobs {
+		contents, err := os.ReadFile(filepath.Join(fixtureRoot, name))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if actual := fmt.Sprintf("%x", sha256.Sum256(contents)); actual != expected {
-			t.Fatalf("vendored N-1 fixture %s hash=%s, want pinned historical bytes %s", name, actual, expected)
+		if got := gitBlobID(contents); got != want {
+			t.Fatalf("vendored N-1 fixture %s is blob %s, want the historical blob %s from commit %s", name, got, want, previousReleaseCommit)
 		}
 	}
+
+	tree, err := gitTreeBlobs(root, previousReleaseCommit, "charts/local-rwx")
+	if err != nil {
+		// A shallow clone or a source tarball cannot reach the commit. The blob
+		// ids above still pin the exact bytes; CI checks out full history so the
+		// tie to the commit is proven there.
+		t.Logf("skipping the commit-tree half of the provenance check: %v", err)
+		return
+	}
+	if !reflect.DeepEqual(tree, historicalBlobs) {
+		t.Fatalf("commit %s references %v under charts/local-rwx, but the fixture pins %v", previousReleaseCommit, tree, historicalBlobs)
+	}
+}
+
+func gitBlobID(contents []byte) string {
+	digest := sha1.New()
+	fmt.Fprintf(digest, "blob %d%c", len(contents), 0)
+	digest.Write(contents)
+	return fmt.Sprintf("%x", digest.Sum(nil))
+}
+
+// gitTreeBlobs lists the blob ids a commit's tree references under prefix,
+// keyed by the path relative to that prefix.
+func gitTreeBlobs(root, commit, prefix string) (map[string]string, error) {
+	command := exec.Command("git", "-C", root, "ls-tree", "-r", commit, "--", prefix)
+	output, err := command.Output()
+	if err != nil {
+		return nil, fmt.Errorf("git ls-tree %s: %w", commit, err)
+	}
+	blobs := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(output)), "\n") {
+		if line == "" {
+			continue
+		}
+		meta, path, found := strings.Cut(line, "\t")
+		if !found {
+			return nil, fmt.Errorf("unexpected git ls-tree line %q", line)
+		}
+		fields := strings.Fields(meta)
+		if len(fields) != 3 || fields[1] != "blob" {
+			return nil, fmt.Errorf("unexpected git ls-tree entry %q", line)
+		}
+		blobs[strings.TrimPrefix(path, prefix+"/")] = fields[2]
+	}
+	if len(blobs) == 0 {
+		return nil, fmt.Errorf("commit %s has no blobs under %s", commit, prefix)
+	}
+	return blobs, nil
 }
 
 func assertObjectsEqual(t *testing.T, source string, gotYAML, wantYAML []byte) {

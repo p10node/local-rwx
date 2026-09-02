@@ -13,6 +13,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The N-1 chart fixture proves its provenance against the tree at the
+          # pinned v0.1.0 commit, which a shallow clone cannot reach.
+          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
