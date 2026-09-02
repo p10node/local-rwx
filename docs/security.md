@@ -37,6 +37,8 @@ boundary by setting the server container privileged or adding `CAP_SYS_ADMIN`.
 
 ## Network
 
+The node agent holds no write access to any cluster-scoped object. It publishes free-space telemetry to a Lease named after its node in `local-rwx-server`, because RBAC cannot scope a Node write to the writer's own Node and a cluster-wide `nodes: patch` would let a compromised agent taint, label, or cordon every Node. Its host mounts are limited to read-only `/usr`, `/sbin`, `/bin`, `/proc`, and the StorageClass backing path; host `/` is not mounted, so `/var/lib/kubelet`, `/etc/kubernetes`, and `/root` are out of reach.
+
 NFSv4.1 uses TCP 2049 only. There is no NFSv3, rpcbind, statd, mountd, or UDP endpoint. Dedicated endpoints get an exact-selector NetworkPolicy that allows TCP 2049 from discovered node InternalIP `/32` or `/128` peers and Node pod CIDRs; both source forms occur for legitimate kubelet mounts across dataplanes. It cannot portably distinguish those ranges from arbitrary pod traffic. Shared endpoints have no default NetworkPolicy because restrictive peers also broke legitimate cross-node mounts in live Calico testing. Both modes require a trusted cluster and neither policy state is a hostile-tenant boundary.
 
 `rootSquash=true` is the default. Disabling it lets client root act as server root and is unsafe across tenants.

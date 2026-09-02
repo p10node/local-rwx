@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"time"
 
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 )
@@ -24,7 +25,12 @@ const (
 
 // Select chooses a deterministic, Ready, schedulable storage node. PVC annotation
 // has precedence over the StorageClass parameter because it is the per-claim override.
-func Select(nodes []corev1.Node, pvc *corev1.PersistentVolumeClaim, parameters map[string]string, volumesByNode map[string]int) (corev1.Node, error) {
+//
+// reports maps a node name to the free-space annotations its agent published. The
+// agent writes those to a namespaced Lease rather than to the Node object: RBAC
+// cannot scope a Node write to the writer's own Node, so a Node-writing agent
+// would hold cluster-wide permission to taint, label, or cordon every Node.
+func Select(nodes []corev1.Node, reports map[string]map[string]string, pvc *corev1.PersistentVolumeClaim, parameters map[string]string, volumesByNode map[string]int) (corev1.Node, error) {
 	explicit := ""
 	selectedByScheduler := false
 	minimumFreeBytes := DefaultMinFreeBytes
@@ -60,7 +66,7 @@ func Select(nodes []corev1.Node, pvc *corev1.PersistentVolumeClaim, parameters m
 			continue
 		}
 		if minimumFreeBytes > 0 {
-			free, err := reportedFreeBytes(candidate, storagePath, now)
+			free, err := reportedFreeBytes(candidate.Name, reports[candidate.Name], storagePath, now)
 			if err != nil {
 				if firstTelemetryError == nil {
 					firstTelemetryError = err
@@ -85,7 +91,7 @@ func Select(nodes []corev1.Node, pvc *corev1.PersistentVolumeClaim, parameters m
 				return corev1.Node{}, fmt.Errorf("requested node %q is tainted or unschedulable; make it schedulable or choose another with StorageClass parameter nodeName or PVC annotation %s", explicit, NodeAnnotation)
 			}
 			if minimumFreeBytes > 0 {
-				free, err := reportedFreeBytes(candidate, storagePath, now)
+				free, err := reportedFreeBytes(candidate.Name, reports[candidate.Name], storagePath, now)
 				if err != nil {
 					return corev1.Node{}, fmt.Errorf("requested node %q has invalid free-space telemetry: %w; repair the local-rwx agent before retrying", explicit, err)
 				}
@@ -136,26 +142,35 @@ func Select(nodes []corev1.Node, pvc *corev1.PersistentVolumeClaim, parameters m
 	return eligible[0], nil
 }
 
-func reportedFreeBytes(node corev1.Node, storagePath string, now time.Time) (uint64, error) {
-	free, err := strconv.ParseUint(node.Annotations[FreeBytesAnnotation], 10, 64)
+func reportedFreeBytes(nodeName string, report map[string]string, storagePath string, now time.Time) (uint64, error) {
+	free, err := strconv.ParseUint(report[FreeBytesAnnotation], 10, 64)
 	if err != nil {
-		return 0, fmt.Errorf("node %s has no valid %s report", node.Name, FreeBytesAnnotation)
+		return 0, fmt.Errorf("node %s has no valid %s report", nodeName, FreeBytesAnnotation)
 	}
-	reportedPath := filepath.Clean(node.Annotations[FreeBytesPathAnnotation])
+	reportedPath := filepath.Clean(report[FreeBytesPathAnnotation])
 	if reportedPath != filepath.Clean(storagePath) {
-		return 0, fmt.Errorf("node %s reports path %q, not StorageClass path %q", node.Name, node.Annotations[FreeBytesPathAnnotation], storagePath)
+		return 0, fmt.Errorf("node %s reports path %q, not StorageClass path %q", nodeName, report[FreeBytesPathAnnotation], storagePath)
 	}
-	observedAt, err := time.Parse(time.RFC3339Nano, node.Annotations[FreeBytesObservedAtAnnotation])
+	observedAt, err := time.Parse(time.RFC3339Nano, report[FreeBytesObservedAtAnnotation])
 	if err != nil {
-		return 0, fmt.Errorf("node %s has no valid %s timestamp", node.Name, FreeBytesObservedAtAnnotation)
+		return 0, fmt.Errorf("node %s has no valid %s timestamp", nodeName, FreeBytesObservedAtAnnotation)
 	}
 	if observedAt.After(now) {
-		return 0, fmt.Errorf("node %s free-space report is from the future (%s)", node.Name, observedAt.UTC().Format(time.RFC3339Nano))
+		return 0, fmt.Errorf("node %s free-space report is from the future (%s)", nodeName, observedAt.UTC().Format(time.RFC3339Nano))
 	}
 	if now.Sub(observedAt) > FreeBytesMaxAge {
-		return 0, fmt.Errorf("node %s free-space report is stale (%s old)", node.Name, now.Sub(observedAt).Round(time.Second))
+		return 0, fmt.Errorf("node %s free-space report is stale (%s old)", nodeName, now.Sub(observedAt).Round(time.Second))
 	}
 	return free, nil
+}
+
+// ReportsFromLeases indexes the agent free-space leases by node name.
+func ReportsFromLeases(leases []coordinationv1.Lease) map[string]map[string]string {
+	reports := make(map[string]map[string]string, len(leases))
+	for _, lease := range leases {
+		reports[lease.Name] = lease.Annotations
+	}
+	return reports
 }
 
 func isSchedulable(node corev1.Node) bool {

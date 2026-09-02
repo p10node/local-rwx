@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
@@ -19,6 +20,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	ext "sigs.k8s.io/sig-storage-lib-external-provisioner/v10/controller"
 
+	localagent "github.com/p10node/local-rwx/internal/agent"
 	localmetrics "github.com/p10node/local-rwx/internal/metrics"
 )
 
@@ -106,7 +108,7 @@ func TestInitializeMetricsRestoresManagedVolumesAfterRestart(t *testing.T) {
 }
 
 func TestProvisionCreatesImmutableNFSCoordinatesFromServiceClusterIP(t *testing.T) {
-	client := fake.NewSimpleClientset(readyNodeForProvision("worker-a"))
+	client := fake.NewSimpleClientset(readyNodeForProvision("worker-a"), freeSpaceLeaseFor("worker-a"))
 	server := &fakeServer{ip: "10.96.1.44"}
 	dirs := &fakeDirectories{}
 	p := New(client, server, dirs, record.NewFakeRecorder(20))
@@ -133,7 +135,7 @@ func TestProvisionCreatesImmutableNFSCoordinatesFromServiceClusterIP(t *testing.
 }
 
 func TestProvisionUsesExplicitSafeNFS41MountOptions(t *testing.T) {
-	client := fake.NewSimpleClientset(readyNodeForProvision("worker-a"))
+	client := fake.NewSimpleClientset(readyNodeForProvision("worker-a"), freeSpaceLeaseFor("worker-a"))
 	p := New(client, &fakeServer{ip: "10.96.1.44"}, &fakeDirectories{}, record.NewFakeRecorder(20))
 	pv, _, err := p.Provision(context.Background(), ext.ProvisionOptions{PVName: "pvc-u", PVC: pvcForProvision("claim", "u"), StorageClass: &storagev1.StorageClass{}})
 	if err != nil {
@@ -146,7 +148,7 @@ func TestProvisionUsesExplicitSafeNFS41MountOptions(t *testing.T) {
 }
 
 func TestProvisionCopiesStorageClassMountOptions(t *testing.T) {
-	client := fake.NewSimpleClientset(readyNodeForProvision("worker-a"))
+	client := fake.NewSimpleClientset(readyNodeForProvision("worker-a"), freeSpaceLeaseFor("worker-a"))
 	p := New(client, &fakeServer{ip: "10.96.1.44"}, &fakeDirectories{}, record.NewFakeRecorder(20))
 	want := []string{"nfsvers=4.1", "hard", "noatime", "actimeo=60", "nconnect=4"}
 	pv, _, err := p.Provision(context.Background(), ext.ProvisionOptions{
@@ -167,7 +169,7 @@ func TestProvisionRejectsSoftMountWithActionableEvent(t *testing.T) {
 		t.Run(strings.TrimSpace(option), func(t *testing.T) {
 			recorder := record.NewFakeRecorder(20)
 			server := &fakeServer{ip: "10.96.1.44"}
-			p := New(fake.NewSimpleClientset(readyNodeForProvision("worker-a")), server, &fakeDirectories{}, recorder)
+			p := New(fake.NewSimpleClientset(readyNodeForProvision("worker-a"), freeSpaceLeaseFor("worker-a")), server, &fakeDirectories{}, recorder)
 			_, _, err := p.Provision(context.Background(), ext.ProvisionOptions{
 				PVName:       "pvc-u",
 				PVC:          pvcForProvision("claim", "u"),
@@ -208,7 +210,7 @@ func TestProvisionRejectsMountOptionsOutsideNFS41HardTCPContract(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			recorder := record.NewFakeRecorder(20)
 			server := &fakeServer{ip: "10.96.1.44"}
-			p := New(fake.NewSimpleClientset(readyNodeForProvision("worker-a")), server, &fakeDirectories{}, recorder)
+			p := New(fake.NewSimpleClientset(readyNodeForProvision("worker-a"), freeSpaceLeaseFor("worker-a")), server, &fakeDirectories{}, recorder)
 			_, _, err := p.Provision(context.Background(), ext.ProvisionOptions{
 				PVName:       "pvc-u",
 				PVC:          pvcForProvision("claim", "u"),
@@ -235,7 +237,7 @@ func TestProvisionRejectsMountOptionsOutsideNFS41HardTCPContract(t *testing.T) {
 func TestProvisionDedicatedUsesPVNameIdentityAndPerVolumeEndpoint(t *testing.T) {
 	server := &fakeServer{ip: "10.96.2.50"}
 	dirs := &fakeDirectories{}
-	p := New(fake.NewSimpleClientset(readyNodeForProvision("worker-a")), server, dirs, record.NewFakeRecorder(20))
+	p := New(fake.NewSimpleClientset(readyNodeForProvision("worker-a"), freeSpaceLeaseFor("worker-a")), server, dirs, record.NewFakeRecorder(20))
 	p.EnableDedicated()
 	pv, _, err := p.Provision(context.Background(), ext.ProvisionOptions{PVName: "pvc-pvc-uid", PVC: pvcForProvision("dedicated", "pvc-uid"), StorageClass: &storagev1.StorageClass{Parameters: map[string]string{"mode": "dedicated"}}})
 	if err != nil {
@@ -258,7 +260,7 @@ func TestProvisionDedicatedUsesPVNameIdentityAndPerVolumeEndpoint(t *testing.T) 
 func TestProvisionDedicatedRollsBackEndpointAfterDirectoryFailureWithUncanceledContext(t *testing.T) {
 	server := &fakeServer{ip: "10.96.2.50"}
 	dirs := &fakeDirectories{ensureErr: errors.New("directory failed")}
-	p := New(fake.NewSimpleClientset(readyNodeForProvision("worker-a")), server, dirs, record.NewFakeRecorder(20))
+	p := New(fake.NewSimpleClientset(readyNodeForProvision("worker-a"), freeSpaceLeaseFor("worker-a")), server, dirs, record.NewFakeRecorder(20))
 	p.EnableDedicated()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -277,7 +279,7 @@ func TestProvisionDedicatedRollsBackEndpointAfterDirectoryFailureWithUncanceledC
 func TestProvisionDedicatedRetainsPrimaryAndRollbackErrors(t *testing.T) {
 	server := &fakeServer{ip: "10.96.2.50", deleteErr: errors.New("cleanup failed")}
 	dirs := &fakeDirectories{ensureErr: errors.New("directory failed")}
-	p := New(fake.NewSimpleClientset(readyNodeForProvision("worker-a")), server, dirs, record.NewFakeRecorder(20))
+	p := New(fake.NewSimpleClientset(readyNodeForProvision("worker-a"), freeSpaceLeaseFor("worker-a")), server, dirs, record.NewFakeRecorder(20))
 	p.EnableDedicated()
 	_, _, err := p.Provision(context.Background(), ext.ProvisionOptions{PVName: "pvc-rollback-errors", PVC: pvcForProvision("dedicated", "rollback-errors"), StorageClass: &storagev1.StorageClass{Parameters: map[string]string{"mode": "dedicated"}}})
 	if err == nil || !strings.Contains(err.Error(), "directory failed") || !strings.Contains(err.Error(), "cleanup failed") {
@@ -286,7 +288,7 @@ func TestProvisionDedicatedRetainsPrimaryAndRollbackErrors(t *testing.T) {
 }
 
 func TestProvisionHostpathCreatesLocalRWOWithoutNFS(t *testing.T) {
-	client := fake.NewSimpleClientset(readyNodeForProvision("worker-a"))
+	client := fake.NewSimpleClientset(readyNodeForProvision("worker-a"), freeSpaceLeaseFor("worker-a"))
 	p := New(client, &fakeServer{ip: "10.96.1.44"}, &fakeDirectories{}, record.NewFakeRecorder(20))
 	pvc := pvcForProvision("db", "db-uid")
 	pvc.Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
@@ -308,7 +310,7 @@ func TestProvisionHostpathCreatesLocalRWOWithoutNFS(t *testing.T) {
 
 func TestKnownDatabaseOnNFSWarnsButStillProvisions(t *testing.T) {
 	recorder := record.NewFakeRecorder(20)
-	p := New(fake.NewSimpleClientset(readyNodeForProvision("worker-a")), &fakeServer{ip: "10.96.1.44"}, &fakeDirectories{}, recorder)
+	p := New(fake.NewSimpleClientset(readyNodeForProvision("worker-a"), freeSpaceLeaseFor("worker-a")), &fakeServer{ip: "10.96.1.44"}, &fakeDirectories{}, recorder)
 	pvc := pvcForProvision("mongo", "u")
 	pvc.Labels = map[string]string{"app.kubernetes.io/name": "mongodb"}
 	if _, _, err := p.Provision(context.Background(), ext.ProvisionOptions{PVName: "pvc-u", PVC: pvc, StorageClass: &storagev1.StorageClass{}}); err != nil {
@@ -321,7 +323,7 @@ func TestKnownDatabaseOnNFSWarnsButStillProvisions(t *testing.T) {
 }
 
 func TestProvisionFailsAndEmitsEventWhenVolumeCountsCannotBeListed(t *testing.T) {
-	client := fake.NewSimpleClientset(readyNodeForProvision("worker-a"))
+	client := fake.NewSimpleClientset(readyNodeForProvision("worker-a"), freeSpaceLeaseFor("worker-a"))
 	client.PrependReactor("list", "persistentvolumes", func(clienttesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("API unavailable")
 	})
@@ -345,7 +347,7 @@ func TestProvisionFailsAndEmitsEventWhenVolumeCountsCannotBeListed(t *testing.T)
 
 func TestProvisionValidatesRecordedEndpointWithoutReconcilingServer(t *testing.T) {
 	existing := existingPVForProvision("worker-a", "10.96.9.9")
-	client := fake.NewSimpleClientset(readyNodeForProvision("worker-a"), existing)
+	client := fake.NewSimpleClientset(readyNodeForProvision("worker-a"), freeSpaceLeaseFor("worker-a"), existing)
 	server := &fakeServer{ip: "10.96.1.44"}
 	p := New(client, server, &fakeDirectories{}, record.NewFakeRecorder(20))
 	pvc := pvcForProvision("next", "uid-next")
@@ -363,7 +365,7 @@ func TestProvisionValidatesRecordedEndpointWithoutReconcilingServer(t *testing.T
 }
 
 func TestProvisionRefusesMissingRecordedEndpointWithActionableEvent(t *testing.T) {
-	client := fake.NewSimpleClientset(readyNodeForProvision("worker-a"), existingPVForProvision("worker-a", "10.96.9.9"))
+	client := fake.NewSimpleClientset(readyNodeForProvision("worker-a"), freeSpaceLeaseFor("worker-a"), existingPVForProvision("worker-a", "10.96.9.9"))
 	recorder := record.NewFakeRecorder(20)
 	server := &fakeServer{validateErr: errors.New("Service is missing; run the controller once with --recover")}
 	p := New(client, server, &fakeDirectories{}, recorder)
@@ -428,12 +430,19 @@ func TestRecoverServersSkipsHostpathAndDedicatedVolumes(t *testing.T) {
 	}
 }
 
+// readyNodeForProvision deliberately carries no free-space annotations: telemetry
+// now travels on a namespaced Lease, and the Node object must not be consulted.
 func readyNodeForProvision(name string) *corev1.Node {
-	return &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, Annotations: map[string]string{
+	return &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name},
+		Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}}}
+}
+
+func freeSpaceLeaseFor(name string) *coordinationv1.Lease {
+	return &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: localagent.ReportNamespace, Annotations: map[string]string{
 		"local-rwx.p10node.io/free-bytes":             "10737418240",
 		"local-rwx.p10node.io/free-bytes-observed-at": time.Now().UTC().Format(time.RFC3339Nano),
 		"local-rwx.p10node.io/free-bytes-path":        "/var/lib/local-rwx",
-	}}, Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}}}
+	}}}
 }
 
 func pvcForProvision(name string, uid types.UID) *corev1.PersistentVolumeClaim {
@@ -453,7 +462,7 @@ func existingPVForProvision(node, clusterIP string) *corev1.PersistentVolume {
 func TestProvisionRejectsDedicatedWhenNotEnabled(t *testing.T) {
 	recorder := record.NewFakeRecorder(20)
 	server := &fakeServer{ip: "10.96.2.50"}
-	p := New(fake.NewSimpleClientset(readyNodeForProvision("worker-a")), server, &fakeDirectories{}, recorder)
+	p := New(fake.NewSimpleClientset(readyNodeForProvision("worker-a"), freeSpaceLeaseFor("worker-a")), server, &fakeDirectories{}, recorder)
 	_, _, err := p.Provision(context.Background(), ext.ProvisionOptions{PVName: "pvc-pvc-uid", PVC: pvcForProvision("dedicated", "pvc-uid"), StorageClass: &storagev1.StorageClass{Parameters: map[string]string{"mode": "dedicated"}}})
 	if err == nil {
 		t.Fatal("dedicated mode must be rejected unless the controller opts in")
@@ -477,14 +486,14 @@ func TestProvisionRejectsDedicatedWhenNotEnabled(t *testing.T) {
 func TestDeleteDedicatedVolumeSucceedsWhenModeIsDisabled(t *testing.T) {
 	server := &fakeServer{ip: "10.96.2.50"}
 	dirs := &fakeDirectories{}
-	enabled := New(fake.NewSimpleClientset(readyNodeForProvision("worker-a")), server, dirs, record.NewFakeRecorder(20))
+	enabled := New(fake.NewSimpleClientset(readyNodeForProvision("worker-a"), freeSpaceLeaseFor("worker-a")), server, dirs, record.NewFakeRecorder(20))
 	enabled.EnableDedicated()
 	pv, _, err := enabled.Provision(context.Background(), ext.ProvisionOptions{PVName: "pvc-pvc-uid", PVC: pvcForProvision("dedicated", "pvc-uid"), StorageClass: &storagev1.StorageClass{Parameters: map[string]string{"mode": "dedicated"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Disabling the mode must never strand a volume that was provisioned while it was on.
-	disabled := New(fake.NewSimpleClientset(readyNodeForProvision("worker-a")), server, dirs, record.NewFakeRecorder(20))
+	disabled := New(fake.NewSimpleClientset(readyNodeForProvision("worker-a"), freeSpaceLeaseFor("worker-a")), server, dirs, record.NewFakeRecorder(20))
 	if err := disabled.Delete(context.Background(), pv); err != nil {
 		t.Fatalf("deleting an existing dedicated PV must work with the mode disabled: %v", err)
 	}

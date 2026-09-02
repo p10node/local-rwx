@@ -176,12 +176,13 @@ kubectl --context "$context" -n "$server_ns" rollout status daemonset/local-rwx-
 [ "$(kubectl --context "$context" get storageclass local-rwx-hostpath -o jsonpath='{.volumeBindingMode}')" = "WaitForFirstConsumer" ] || fail "hostpath StorageClass is not WaitForFirstConsumer"
 for node in "$cluster-control-plane" "$cluster-worker" "$cluster-worker2"; do
   deadline=$((SECONDS + 60))
-  until [ -n "$(kubectl --context "$context" get node "$node" -o jsonpath='{.metadata.annotations.local-rwx\.p10node\.io/free-bytes}')" ] &&
-    [ "$(kubectl --context "$context" get node "$node" -o jsonpath='{.metadata.annotations.local-rwx\.p10node\.io/free-bytes-path}')" = "/var/lib/local-rwx" ] &&
-    [ -n "$(kubectl --context "$context" get node "$node" -o jsonpath='{.metadata.annotations.local-rwx\.p10node\.io/free-bytes-observed-at}')" ]; do
+  until [ -n "$(kubectl --context "$context" -n "$server_ns" get lease "$node" -o jsonpath='{.metadata.annotations.local-rwx\.p10node\.io/free-bytes}' 2>/dev/null)" ] &&
+    [ "$(kubectl --context "$context" -n "$server_ns" get lease "$node" -o jsonpath='{.metadata.annotations.local-rwx\.p10node\.io/free-bytes-path}' 2>/dev/null)" = "/var/lib/local-rwx" ] &&
+    [ -n "$(kubectl --context "$context" -n "$server_ns" get lease "$node" -o jsonpath='{.metadata.annotations.local-rwx\.p10node\.io/free-bytes-observed-at}' 2>/dev/null)" ]; do
     (( SECONDS < deadline )) || fail "agent did not publish a complete free-space lease for $node"
     sleep 1
   done
+  [ -z "$(kubectl --context "$context" get node "$node" -o jsonpath='{.metadata.annotations.local-rwx\.p10node\.io/free-bytes}')" ] || fail "agent wrote free-space telemetry onto Node $node; it must only write its namespaced lease"
 done
 [ "$(kubectl --context "$context" -n "$controller_ns" get deployment local-rwx-controller -o jsonpath='{.spec.strategy.type}')" = "Recreate" ] || fail "controller rollout strategy can deadlock leader-gated readiness"
 kubectl --context "$context" create namespace "$test_ns"

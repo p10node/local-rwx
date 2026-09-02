@@ -82,9 +82,9 @@ assert_current_install() {
   test "$(kubectl --context "$context" auth can-i delete nodes --as=system:serviceaccount:local-rwx-system:local-rwx-controller 2>/dev/null || true)" = "no"
   for node in "$cluster-control-plane" "$cluster-worker" "$cluster-worker2"; do
     deadline=$((SECONDS + 60))
-    until [ -n "$(kubectl --context "$context" get node "$node" -o go-template='{{ index .metadata.annotations "local-rwx.p10node.io/free-bytes" }}')" ] &&
-      [ "$(kubectl --context "$context" get node "$node" -o go-template='{{ index .metadata.annotations "local-rwx.p10node.io/free-bytes-path" }}')" = "$expected_backing_path" ] &&
-      [ -n "$(kubectl --context "$context" get node "$node" -o go-template='{{ index .metadata.annotations "local-rwx.p10node.io/free-bytes-observed-at" }}')" ]; do
+    until [ -n "$(kubectl --context "$context" -n local-rwx-server get lease "$node" -o go-template='{{ index .metadata.annotations "local-rwx.p10node.io/free-bytes" }}' 2>/dev/null)" ] &&
+      [ "$(kubectl --context "$context" -n local-rwx-server get lease "$node" -o go-template='{{ index .metadata.annotations "local-rwx.p10node.io/free-bytes-path" }}' 2>/dev/null)" = "$expected_backing_path" ] &&
+      [ -n "$(kubectl --context "$context" -n local-rwx-server get lease "$node" -o go-template='{{ index .metadata.annotations "local-rwx.p10node.io/free-bytes-observed-at" }}' 2>/dev/null)" ]; do
       if (( SECONDS >= deadline )); then
         echo "agent did not publish complete free-space lease for $node" >&2
         exit 1

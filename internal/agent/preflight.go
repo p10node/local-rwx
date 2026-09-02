@@ -13,7 +13,9 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	types "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
@@ -26,6 +28,13 @@ const (
 	FreeBytesObservedAtAnnotation = "local-rwx.p10node.io/free-bytes-observed-at"
 	FreeBytesPathAnnotation       = "local-rwx.p10node.io/free-bytes-path"
 	DefaultStoragePath            = "/var/lib/local-rwx"
+	// ReportNamespace holds one Lease per node carrying that node's free-space
+	// telemetry. Kubernetes RBAC cannot restrict a Node write to the writer's own
+	// Node, so the agent never writes Node objects: cluster-wide "nodes: patch"
+	// would let any compromised agent pod taint, label, or cordon every Node in
+	// the cluster. A namespaced Lease keeps the blast radius inside this chart's
+	// own namespace.
+	ReportNamespace = "local-rwx-server"
 )
 
 type Result struct {
@@ -89,6 +98,10 @@ func Run(ctx context.Context, client kubernetes.Interface, recorder record.Event
 }
 
 func RunForPath(ctx context.Context, client kubernetes.Interface, recorder record.EventRecorder, nodeName, hostRoot, storagePath, listen string) error {
+	return RunForPathInNamespace(ctx, client, recorder, nodeName, hostRoot, storagePath, listen, ReportNamespace)
+}
+
+func RunForPathInNamespace(ctx context.Context, client kubernetes.Interface, recorder record.EventRecorder, nodeName, hostRoot, storagePath, listen, namespace string) error {
 	if nodeName == "" {
 		return fmt.Errorf("NODE_NAME is required")
 	}
@@ -108,13 +121,13 @@ func RunForPath(ctx context.Context, client kubernetes.Interface, recorder recor
 			PreflightOK.WithLabelValues(nodeName).Set(0)
 			FreeBytes.WithLabelValues(nodeName).Set(0)
 			recorder.Eventf(node, corev1.EventTypeWarning, "NFSClientUnavailable", "%s", err.Error())
-			if patchErr := reportFreeBytes(ctx, client, nodeName, 0, storagePath, observedAt); patchErr != nil {
+			if patchErr := reportFreeBytes(ctx, client, namespace, nodeName, 0, storagePath, observedAt); patchErr != nil {
 				return fmt.Errorf("mark node unavailable after NFS preflight failure: %w", patchErr)
 			}
 		} else {
 			PreflightOK.WithLabelValues(nodeName).Set(1)
 			FreeBytes.WithLabelValues(nodeName).Set(float64(result.FreeBytes))
-			if patchErr := reportFreeBytes(ctx, client, nodeName, result.FreeBytes, storagePath, observedAt); patchErr != nil {
+			if patchErr := reportFreeBytes(ctx, client, namespace, nodeName, result.FreeBytes, storagePath, observedAt); patchErr != nil {
 				return fmt.Errorf("report node free space: %w", patchErr)
 			}
 		}
@@ -126,18 +139,36 @@ func RunForPath(ctx context.Context, client kubernetes.Interface, recorder recor
 	}
 }
 
-func reportFreeBytes(ctx context.Context, client kubernetes.Interface, nodeName string, freeBytes uint64, storagePath string, observedAt time.Time) error {
+// reportFreeBytes publishes this node's free-space lease. The Lease is named
+// after the node and lives in namespace, so the agent needs no write access to
+// any cluster-scoped object.
+func reportFreeBytes(ctx context.Context, client kubernetes.Interface, namespace, nodeName string, freeBytes uint64, storagePath string, observedAt time.Time) error {
 	annotations := map[string]string{
 		FreeBytesAnnotation:           fmt.Sprint(freeBytes),
 		FreeBytesPathAnnotation:       storagePath,
 		FreeBytesObservedAtAnnotation: observedAt.Format(time.RFC3339Nano),
 	}
-	payload, err := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": annotations}})
+	renew := metav1.NewMicroTime(observedAt)
+	payload, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{"annotations": annotations},
+		"spec":     map[string]any{"holderIdentity": nodeName, "renewTime": renew},
+	})
 	if err != nil {
-		return fmt.Errorf("encode free-space annotation patch: %w", err)
+		return fmt.Errorf("encode free-space lease patch: %w", err)
 	}
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		_, err := client.CoreV1().Nodes().Patch(ctx, nodeName, types.MergePatchType, payload, metav1.PatchOptions{})
+	leases := client.CoordinationV1().Leases(namespace)
+	transient := func(err error) bool { return apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err) }
+	return retry.OnError(retry.DefaultRetry, transient, func() error {
+		_, err := leases.Patch(ctx, nodeName, types.MergePatchType, payload, metav1.PatchOptions{})
+		if !apierrors.IsNotFound(err) {
+			return err
+		}
+		lease := &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{Name: nodeName, Namespace: namespace, Annotations: annotations, Labels: map[string]string{"app.kubernetes.io/name": "local-rwx-agent"}},
+			Spec:       coordinationv1.LeaseSpec{HolderIdentity: &nodeName, RenewTime: &renew},
+		}
+		// A concurrent creator returns AlreadyExists, which transient() retries as a patch.
+		_, err = leases.Create(ctx, lease, metav1.CreateOptions{})
 		return err
 	})
 }

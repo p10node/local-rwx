@@ -74,6 +74,9 @@ rules:
 - apiGroups: ["apps"]
   resources: ["deployments"]
   verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+- apiGroups: ["coordination.k8s.io"]
+  resources: ["leases"]
+  verbs: ["get", "list", "watch"]
 - apiGroups: ["policy"]
   resources: ["poddisruptionbudgets"]
   verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
@@ -188,9 +191,13 @@ kind: ClusterRole
 metadata:
   name: local-rwx-agent
 rules:
+# Read-only on Nodes. Kubernetes RBAC cannot restrict a Node write to the pod's
+# own Node, so a cluster-wide "nodes: patch" would let any compromised agent
+# taint, label, or cordon every Node. Free-space telemetry goes to a namespaced
+# Lease instead; see the local-rwx-agent Role in local-rwx-server.
 - apiGroups: [""]
   resources: ["nodes"]
-  verbs: ["get", "update", "patch"]
+  verbs: ["get", "list", "watch"]
 - apiGroups: [""]
   resources: ["events"]
   verbs: ["get", "create", "update", "patch"]
@@ -202,6 +209,30 @@ metadata:
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
+  name: local-rwx-agent
+subjects:
+- kind: ServiceAccount
+  name: local-rwx-agent
+  namespace: local-rwx-server
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: local-rwx-agent
+  namespace: local-rwx-server
+rules:
+- apiGroups: ["coordination.k8s.io"]
+  resources: ["leases"]
+  verbs: ["get", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: local-rwx-agent
+  namespace: local-rwx-server
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
   name: local-rwx-agent
 subjects:
 - kind: ServiceAccount
@@ -252,12 +283,21 @@ spec:
           capabilities: {drop: ["ALL"]}
           seccompProfile: {type: RuntimeDefault}
         volumeMounts:
-        - {name: host, mountPath: /host, readOnly: true}
+        # Only what preflight reads: the mount.nfs helper directories, /proc, and
+        # the storage root. Mounting host / would also expose /var/lib/kubelet
+        # (every pod Secret on the node), /etc/kubernetes, and /root.
+        - {name: host-usr, mountPath: /host/usr, readOnly: true}
+        - {name: host-sbin, mountPath: /host/sbin, readOnly: true}
+        - {name: host-bin, mountPath: /host/bin, readOnly: true}
         - {name: host-proc, mountPath: /host/proc, readOnly: true}
         - {name: storage-root, mountPath: /host/var/lib/local-rwx, readOnly: true}
       volumes:
-      - name: host
-        hostPath: {path: /, type: Directory}
+      - name: host-usr
+        hostPath: {path: /usr, type: Directory}
+      - name: host-sbin
+        hostPath: {path: /sbin, type: Directory}
+      - name: host-bin
+        hostPath: {path: /bin, type: Directory}
       - name: host-proc
         hostPath: {path: /proc, type: Directory}
       - name: storage-root

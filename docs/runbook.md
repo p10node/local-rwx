@@ -78,7 +78,7 @@ Directory-backed volumes have advisory capacity. One PVC can fill the backing fi
 
 ```sh
 kubectl describe node "$DATA_NODE"
-kubectl get node "$DATA_NODE" -o jsonpath='{.metadata.annotations.local-rwx\.p10node\.io/free-bytes}{" bytes path="}{.metadata.annotations.local-rwx\.p10node\.io/free-bytes-path}{" observed="}{.metadata.annotations.local-rwx\.p10node\.io/free-bytes-observed-at}{"\n"}'
+kubectl -n local-rwx-server get lease "$DATA_NODE" -o jsonpath='{.metadata.annotations.local-rwx\.p10node\.io/free-bytes}{" bytes path="}{.metadata.annotations.local-rwx\.p10node\.io/free-bytes-path}{" observed="}{.metadata.annotations.local-rwx\.p10node\.io/free-bytes-observed-at}{"\n"}'
 kubectl -n local-rwx-system logs deployment/local-rwx-controller --since=30m
 kubectl get events -A --sort-by=.lastTimestamp | tail -n 50
 ```

@@ -70,7 +70,7 @@ func main() {
 	broadcaster.StartRecordingToSink(&typedcorev1.EventSinkImpl{Interface: client.CoreV1().Events(corev1.NamespaceAll)})
 	recorder := broadcaster.NewRecorder(clientscheme.Scheme, corev1.EventSource{Component: "local-rwx-controller"})
 	if agentMode {
-		if err := localagent.RunForPath(ctx, client, recorder, os.Getenv("NODE_NAME"), agentHostRoot, agentStoragePath, agentListen); err != nil {
+		if err := localagent.RunForPathInNamespace(ctx, client, recorder, os.Getenv("NODE_NAME"), agentHostRoot, agentStoragePath, agentListen, namespace); err != nil {
 			fatal(err, "run local-rwx node agent")
 		}
 		return
@@ -85,6 +85,7 @@ func main() {
 	servers := nfs.NewEnsurer(client, namespace, serverImage)
 	directories := provisioner.NewJobDirectoryManager(client, namespace, serverImage)
 	backend := provisioner.New(client, servers, directories, recorder)
+	backend.SetReportNamespace(namespace)
 	if enableDedicated {
 		backend.EnableDedicated()
 		ctrl.Log.Info("dedicated mode enabled; per-volume network isolation is not portable across CNIs and is not covered by release acceptance")

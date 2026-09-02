@@ -15,6 +15,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	ext "sigs.k8s.io/sig-storage-lib-external-provisioner/v10/controller"
 
+	localagent "github.com/p10node/local-rwx/internal/agent"
 	localmetrics "github.com/p10node/local-rwx/internal/metrics"
 	nodeselect "github.com/p10node/local-rwx/internal/node"
 )
@@ -62,10 +63,11 @@ type Provisioner struct {
 	recorder         record.EventRecorder
 	now              func() time.Time
 	dedicatedEnabled bool
+	reportNamespace  string
 }
 
 func New(client kubernetes.Interface, servers ServerEnsurer, directories DirectoryManager, recorder record.EventRecorder) *Provisioner {
-	return &Provisioner{client: client, servers: servers, directories: directories, recorder: recorder, now: time.Now}
+	return &Provisioner{client: client, servers: servers, directories: directories, recorder: recorder, now: time.Now, reportNamespace: localagent.ReportNamespace}
 }
 
 // EnableDedicated opts this controller into provisioning dedicated-mode volumes.
@@ -76,6 +78,14 @@ func New(client kubernetes.Interface, servers ServerEnsurer, directories Directo
 // so disabling the flag never strands a provisioned volume.
 func (p *Provisioner) EnableDedicated() {
 	p.dedicatedEnabled = true
+}
+
+// SetReportNamespace points node selection at the namespace holding the agent
+// free-space leases. It must match the namespace the agent DaemonSet runs in.
+func (p *Provisioner) SetReportNamespace(namespace string) {
+	if namespace != "" {
+		p.reportNamespace = namespace
+	}
 }
 
 func (p *Provisioner) InitializeMetrics(ctx context.Context) error {
@@ -143,11 +153,15 @@ func (p *Provisioner) Provision(ctx context.Context, options ext.ProvisionOption
 	if err != nil {
 		return p.provisionFailure(options.PVC, "NodeDiscoveryFailed", fmt.Errorf("cannot list storage nodes; grant the controller permission to list nodes: %w", err))
 	}
+	leases, err := p.client.CoordinationV1().Leases(p.reportNamespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return p.provisionFailure(options.PVC, "NodeDiscoveryFailed", fmt.Errorf("cannot list agent free-space leases in namespace %s; grant the controller permission to list leases there: %w", p.reportNamespace, err))
+	}
 	counts, endpoints, err := p.volumeInventory(ctx)
 	if err != nil {
 		return p.provisionFailure(options.PVC, "VolumeDiscoveryFailed", fmt.Errorf("cannot list existing volumes to select the least-used node; verify API access and retry: %w", err))
 	}
-	chosen, err := nodeselect.Select(nodes.Items, options.PVC, options.StorageClass.Parameters, counts)
+	chosen, err := nodeselect.Select(nodes.Items, nodeselect.ReportsFromLeases(leases.Items), options.PVC, options.StorageClass.Parameters, counts)
 	if err != nil {
 		return p.provisionFailure(options.PVC, "NoStorageNode", err)
 	}

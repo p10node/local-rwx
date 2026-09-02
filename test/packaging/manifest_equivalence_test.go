@@ -153,3 +153,98 @@ func objectSummary(objects map[string]json.RawMessage) string {
 	sort.Strings(keys)
 	return strings.Join(keys, ", ")
 }
+
+// TestAgentHoldsNoClusterScopedWriteOrHostRoot locks in the least-privilege node
+// agent. RBAC cannot scope a Node write to the writer's own Node, so any cluster
+// -wide write verb on nodes would let a compromised agent pod taint, label, or
+// cordon every Node; mounting host / would expose /var/lib/kubelet, which holds
+// every Secret mounted on that node.
+func TestAgentHoldsNoClusterScopedWriteOrHostRoot(t *testing.T) {
+	root := repositoryRoot(t)
+	manifest, err := os.ReadFile(filepath.Join(root, "deploy/manifest/local-rwx.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	objects := decodeObjects(t, manifest)
+
+	// decodeObjects renders the nil namespace of a cluster-scoped object through
+	// %s, so match on the kind and name rather than that formatting artifact.
+	var clusterRole json.RawMessage
+	for key, object := range objects {
+		if strings.HasPrefix(key, "ClusterRole/") && strings.HasSuffix(key, "/local-rwx-agent") {
+			clusterRole = object
+			break
+		}
+	}
+	if clusterRole == nil {
+		t.Fatal("agent ClusterRole is missing from the generated manifest")
+	}
+	var role struct {
+		Rules []struct {
+			Resources []string `json:"resources"`
+			Verbs     []string `json:"verbs"`
+		} `json:"rules"`
+	}
+	if err := json.Unmarshal(clusterRole, &role); err != nil {
+		t.Fatal(err)
+	}
+	writeVerbs := map[string]bool{"create": true, "update": true, "patch": true, "delete": true, "deletecollection": true}
+	for _, rule := range role.Rules {
+		for _, resource := range rule.Resources {
+			if resource != "nodes" {
+				continue
+			}
+			for _, verb := range rule.Verbs {
+				if writeVerbs[verb] || verb == "*" {
+					t.Fatalf("agent ClusterRole grants %q on nodes; telemetry must go to its namespaced lease instead", verb)
+				}
+			}
+		}
+	}
+
+	daemonSet, found := objects["DaemonSet/local-rwx-server/local-rwx-agent"]
+	if !found {
+		t.Fatal("agent DaemonSet is missing from the generated manifest")
+	}
+	var agent struct {
+		Spec struct {
+			Template struct {
+				Spec struct {
+					Volumes []struct {
+						Name     string `json:"name"`
+						HostPath *struct {
+							Path string `json:"path"`
+						} `json:"hostPath"`
+					} `json:"volumes"`
+					Containers []struct {
+						VolumeMounts []struct {
+							Name     string `json:"name"`
+							ReadOnly bool   `json:"readOnly"`
+						} `json:"volumeMounts"`
+					} `json:"containers"`
+				} `json:"spec"`
+			} `json:"template"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal(daemonSet, &agent); err != nil {
+		t.Fatal(err)
+	}
+	pod := agent.Spec.Template.Spec
+	readOnly := map[string]bool{}
+	for _, container := range pod.Containers {
+		for _, mount := range container.VolumeMounts {
+			readOnly[mount.Name] = mount.ReadOnly
+		}
+	}
+	for _, volume := range pod.Volumes {
+		if volume.HostPath == nil {
+			continue
+		}
+		if volume.HostPath.Path == "/" {
+			t.Fatal("agent mounts host /; mount only the preflight paths it reads")
+		}
+		if !readOnly[volume.Name] {
+			t.Fatalf("agent host mount %q (%s) is writable; every host mount must be read-only", volume.Name, volume.HostPath.Path)
+		}
+	}
+}
