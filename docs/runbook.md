@@ -213,3 +213,33 @@ The safe order is consumers, PVC/PVs, server endpoints, controller, namespaces. 
    ```
 
 4. Remove the installation through the same package manager used to install it (`helm uninstall local-rwx -n local-rwx`, or `kubectl delete -f ...`). Keep the backing root and archives until backup/retention decisions are complete.
+
+## Gate E evidence for a tagged release
+
+A tag runs `hack/gate-e-guard.sh` before anything is built or published, and it
+fails closed. No CI runner can produce these numbers: kind shares one host, so
+its cross-node latency is fiction. The owner measures on real hardware and
+commits the evidence.
+
+Create `docs/benchmarks.md` with four machine-checked lines:
+
+```text
+GATE_E_HARDWARE: 3 physical nodes, Ryzen 7 5800X, NVMe, 10GbE
+GATE_E_RESULTS: docs/benchmarks.csv
+GATE_E_RESULTS_SHA256: <sha256 of docs/benchmarks.csv>
+GATE_E_REPRODUCE: hack/benchmark.sh
+```
+
+The guard refuses the release unless all of these hold:
+
+- `GATE_E_HARDWARE` names at least three physical nodes and does not describe a
+  single-host or emulated environment (`kind`, `minikube`, `simulated`, `TBD`,
+  and similar are rejected).
+- `GATE_E_RESULTS` and `GATE_E_REPRODUCE` are repository-relative paths to
+  committed files, the results file is non-empty, and the reproduction script is
+  executable so a reader can re-run it.
+- `GATE_E_RESULTS_SHA256` matches the results file, which is what stops the prose
+  and the numbers drifting apart.
+
+Run `make gate-e` locally to check the evidence before tagging. Prose in the
+README or `docs/comparison.md` may cite these numbers only once the guard passes.

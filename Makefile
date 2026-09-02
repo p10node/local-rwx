@@ -1,4 +1,4 @@
-.PHONY: generate test unit build verify e2e packaging-acceptance
+.PHONY: generate test unit build verify e2e packaging-acceptance gate-e
 
 generate:
 	go run ./deploy/generate -output deploy/manifest/local-rwx.yaml
@@ -27,3 +27,8 @@ packaging-acceptance:
 	@for scenario in manifest helm kustomize upgrade; do \
 		./test/packaging/acceptance.sh "$$scenario" || exit; \
 	done
+
+# Fails closed until benchmark evidence measured on real multi-node hardware is
+# committed. The tag release workflow runs this before anything is built.
+gate-e:
+	./hack/gate-e-guard.sh

@@ -18,6 +18,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      # First, before any build or publish step. Gate E numbers can only come
+      # from real multi-node hardware, which no CI runner provides, so the guard
+      # refuses a tag that has no committed owner evidence.
+      - name: Gate E owner-evidence guard
+        run: ./hack/gate-e-guard.sh
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
