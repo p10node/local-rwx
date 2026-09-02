@@ -140,7 +140,11 @@ func main() {
 			if err != nil {
 				return fmt.Errorf("read immutable endpoint addresses from managed PVs: %w", err)
 			}
-			return servers.ReconcileServerImages(leaderCtx, recorded)
+			skipped, err := servers.ReconcileServerImages(leaderCtx, recorded)
+			for _, endpoint := range skipped {
+				ctrl.Log.Info("left an NFS server endpoint at its current image because it has no available replica; it is reconciled at the next leadership acquisition, so restart the controller once the endpoint is back", "endpoint", endpoint)
+			}
+			return err
 		},
 		runGC: func(leaderCtx context.Context) {
 			runSharedServerGC(leaderCtx, sharedServerGCInterval, sharedServerGCGrace, servers, time.Now, func(err error) {

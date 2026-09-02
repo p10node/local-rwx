@@ -3,6 +3,7 @@ package nfs
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net"
 	"regexp"
 	"strings"
@@ -32,6 +33,19 @@ type Ensurer struct {
 	namespace    string
 	image        string
 	validateOnly bool
+}
+
+// unavailableEndpointError separates a liveness condition from configuration
+// drift. Provisioning must refuse either way: handing out a PV that points at a
+// server with no running replica strands the claim. A release upgrade must not,
+// because an endpoint that is momentarily rolling out, or whose node is down, is
+// not evidence that the fleet is unsafe -- and failing the whole fleet on it
+// used to exit the controller process, which stops provisioning, garbage
+// collection and recovery cluster-wide for as long as one node stays down.
+type unavailableEndpointError struct{ name string }
+
+func (e *unavailableEndpointError) Error() string {
+	return fmt.Sprintf("NFS server Deployment %s has no available replica; restore the server before provisioning", e.name)
 }
 
 func NewEnsurer(client kubernetes.Interface, namespace, image string) *Ensurer {
@@ -164,18 +178,25 @@ func (e *Ensurer) renewSharedProvisioningLease(ctx context.Context, nodeName, ho
 func (e *Ensurer) ensure(ctx context.Context, nodeName, hostPath string, rootSquash bool, requestedClusterIP string, reconcileExisting bool) (string, error) {
 	name := ServerName(nodeName)
 	labels := serverLabels(name)
-	annotations := map[string]string{
-		AnnotationNode:              nodeName,
-		AnnotationPath:              hostPath,
-		AnnotationSquash:            fmt.Sprint(rootSquash),
-		AnnotationProvisioningSince: time.Now().UTC().Format(time.RFC3339Nano),
+	// The endpoint's immutable identity, and nothing else, goes on the
+	// Deployment. GarbageCollectShared reads the provisioning lease from the
+	// Service, so putting that timestamp on the Deployment as well would land it
+	// in the pod template and make every reconciliation of an existing endpoint
+	// a Recreate rollout -- a real outage for every consumer on that node,
+	// during the one operation whose job is to restore service.
+	identity := map[string]string{
+		AnnotationNode:   nodeName,
+		AnnotationPath:   hostPath,
+		AnnotationSquash: fmt.Sprint(rootSquash),
 	}
+	annotations := map[string]string{AnnotationProvisioningSince: time.Now().UTC().Format(time.RFC3339Nano)}
+	maps.Copy(annotations, identity)
 	if !reconcileExisting {
 		svc, err := e.client.CoreV1().Services(e.namespace).Create(ctx, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: e.namespace, Labels: labels, Annotations: annotations, Finalizers: []string{ResourceFinalizer}}, Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeClusterIP, SessionAffinity: corev1.ServiceAffinityNone, Selector: labels, Ports: []corev1.ServicePort{{Name: "nfs", Protocol: corev1.ProtocolTCP, Port: 2049, TargetPort: intstr.FromInt32(2049)}}}}, metav1.CreateOptions{})
 		if err != nil {
 			return "", fmt.Errorf("create new NFS Service %s failed, possibly because endpoint state appeared concurrently; run --recover before retrying: %w", name, err)
 		}
-		if err := e.ensureDeployment(ctx, name, labels, annotations, nodeName, hostPath, rootSquash, false); err != nil {
+		if err := e.ensureDeployment(ctx, name, labels, identity, nodeName, hostPath, rootSquash, false); err != nil {
 			return "", err
 		}
 		if err := e.ensurePDB(ctx, name, labels, false); err != nil {
@@ -203,7 +224,7 @@ func (e *Ensurer) ensure(ctx context.Context, nodeName, hostPath string, rootSqu
 	if err := validateService(svc, nodeName, hostPath, rootSquash, requestedClusterIP); err != nil {
 		return "", err
 	}
-	if err := e.ensureDeployment(ctx, name, labels, annotations, nodeName, hostPath, rootSquash, reconcileExisting); err != nil {
+	if err := e.ensureDeployment(ctx, name, labels, identity, nodeName, hostPath, rootSquash, reconcileExisting); err != nil {
 		return "", err
 	}
 	if err := e.ensurePDB(ctx, name, labels, reconcileExisting); err != nil {
@@ -306,7 +327,7 @@ func validateDeployment(dep *appsv1.Deployment, nodeName, hostPath string, rootS
 		return fmt.Errorf("NFS server Deployment %s security context drifted from the required non-privileged profile; run --recover before provisioning", name)
 	}
 	if dep.Status.AvailableReplicas < 1 {
-		return fmt.Errorf("NFS server Deployment %s has no available replica; restore the server before provisioning", name)
+		return &unavailableEndpointError{name: name}
 	}
 	if dep.Spec.Replicas == nil || *dep.Spec.Replicas != 1 || dep.Spec.Strategy.Type != appsv1.RecreateDeploymentStrategyType {
 		return fmt.Errorf("NFS server Deployment %s must retain one replica with Recreate strategy; run --recover before provisioning", name)

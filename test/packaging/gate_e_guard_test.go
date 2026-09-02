@@ -151,6 +151,113 @@ func TestGateEGuardRejectsBrokenEvidenceReferences(t *testing.T) {
 	}
 }
 
+// writeNoClaimTree lays out the other accepted Gate E state: a release that
+// publishes no performance number and says so.
+func writeNoClaimTree(t *testing.T, mutate func(t *testing.T, tree string, fields map[string]string)) string {
+	t.Helper()
+	tree := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(tree, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fields := map[string]string{
+		"GATE_E_STATUS": "NO_PUBLISHED_BENCHMARK",
+		"GATE_E_REASON": "the offered cluster is three guests on one host, so the cross-node rows would never leave it",
+	}
+	if mutate != nil {
+		mutate(t, tree, fields)
+	}
+	body := "# Benchmarks\n\n"
+	for _, key := range []string{"GATE_E_STATUS", "GATE_E_REASON", "GATE_E_HARDWARE", "GATE_E_RESULTS", "GATE_E_RESULTS_SHA256", "GATE_E_REPRODUCE"} {
+		if value, present := fields[key]; present {
+			body += key + ": " + value + "\n"
+		}
+	}
+	if extra, present := fields["__body"]; present {
+		body += "\n" + extra + "\n"
+	}
+	if err := os.WriteFile(filepath.Join(tree, "docs/benchmarks.md"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return tree
+}
+
+func TestGateEGuardAcceptsADeclaredAbsenceOfBenchmarks(t *testing.T) {
+	output, ok := runGuard(t, writeNoClaimTree(t, nil))
+	if !ok {
+		t.Fatalf("a release that publishes no performance number was refused: %s", output)
+	}
+	if !strings.Contains(output, "GATE_E_NO_CLAIM_PASS") {
+		t.Fatalf("output=%q, want the no-claim pass marker", output)
+	}
+}
+
+func TestGateEGuardRefusesADeclarationThatStillMakesAClaim(t *testing.T) {
+	cases := map[string]func(t *testing.T, tree string, fields map[string]string){
+		"no reason given": func(_ *testing.T, _ string, fields map[string]string) {
+			delete(fields, "GATE_E_REASON")
+		},
+		// Half-evidence is worse than none: it reads as measured and nothing
+		// checks it.
+		"hardware line alongside the declaration": func(_ *testing.T, _ string, fields map[string]string) {
+			fields["GATE_E_HARDWARE"] = "3 physical nodes, NVMe, 10GbE"
+		},
+		"results line alongside the declaration": func(_ *testing.T, _ string, fields map[string]string) {
+			fields["GATE_E_RESULTS"] = "docs/benchmarks.csv"
+		},
+		"committed results file": func(t *testing.T, tree string, _ map[string]string) {
+			if err := os.WriteFile(filepath.Join(tree, "docs/benchmarks.csv"), []byte("op,p99\nread,880\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"percentile in the declaration itself": func(_ *testing.T, _ string, fields map[string]string) {
+			fields["__body"] = "Cold cross-node reads landed at p99 well inside expectations."
+		},
+		"latency figure in the README": func(t *testing.T, tree string, _ map[string]string) {
+			if err := os.WriteFile(filepath.Join(tree, "README.md"), []byte("# local-rwx\n\nCold reads take 214us.\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"throughput figure in the comparison": func(t *testing.T, tree string, _ map[string]string) {
+			if err := os.WriteFile(filepath.Join(tree, "docs/comparison.md"), []byte("| local-rwx | 950 MiB/s |\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"ratio claim in the README": func(t *testing.T, tree string, _ map[string]string) {
+			if err := os.WriteFile(filepath.Join(tree, "README.md"), []byte("# local-rwx\n\nAround 6x faster than replicated storage.\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"unrecognized status": func(_ *testing.T, _ string, fields map[string]string) {
+			fields["GATE_E_STATUS"] = "PENDING"
+		},
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			output, ok := runGuard(t, writeNoClaimTree(t, mutate))
+			if ok {
+				t.Fatalf("%s was accepted: %s", name, output)
+			}
+			if !strings.Contains(output, "GATE_E_BLOCKED") {
+				t.Fatalf("output=%q, want a GATE_E_BLOCKED refusal", output)
+			}
+		})
+	}
+}
+
+// The guard only runs in the tag workflow, so without this the claim surface
+// could drift for a whole release cycle before anyone found out.
+func TestGateEGuardAcceptsTheCommittedRepositoryState(t *testing.T) {
+	root := repositoryRoot(t)
+	command := exec.Command(filepath.Join(root, "hack/gate-e-guard.sh"))
+	output, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("the committed tree does not satisfy its own Gate E state: %v\n%s", err, output)
+	}
+	if !strings.Contains(string(output), "GATE_E_NO_CLAIM_PASS") && !strings.Contains(string(output), "GATE_E_OWNER_EVIDENCE_PASS") {
+		t.Fatalf("output=%q, want one of the two Gate E pass markers", output)
+	}
+}
+
 func TestReleaseWorkflowRunsTheGateEGuardBeforePublishing(t *testing.T) {
 	workflow, err := os.ReadFile(filepath.Join(repositoryRoot(t), ".github/workflows/release.yaml"))
 	if err != nil {

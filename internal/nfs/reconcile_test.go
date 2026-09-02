@@ -3,6 +3,7 @@ package nfs
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -283,7 +284,7 @@ func TestEnsureExistingServerDoesNotApplyImageDriftOnProvisioningPath(t *testing
 func TestReconcileServerImagesUpdatesExistingManagedDeployment(t *testing.T) {
 	client, _, _ := establishedEndpointWithImage(t, "server:old")
 	upgrader := NewEnsurer(client, "local-rwx-server", "server:new")
-	if err := upgrader.ReconcileServerImages(context.Background(), nil); err != nil {
+	if _, err := upgrader.ReconcileServerImages(context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
 	dep, err := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), ServerName("worker-a"), metav1.GetOptions{})
@@ -304,7 +305,7 @@ func TestReconcileServerImagesMigratesExactV010SharedShapeAtomically(t *testing.
 	if _, err := client.AppsV1().Deployments("local-rwx-server").Update(context.Background(), dep, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := NewEnsurer(client, "local-rwx-server", "server:new").ReconcileServerImages(context.Background(), nil); err != nil {
+	if _, err := NewEnsurer(client, "local-rwx-server", "server:new").ReconcileServerImages(context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
 	dep, _ = client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), name, metav1.GetOptions{})
@@ -354,7 +355,7 @@ func TestReconcileServerImagesRejectsDriftBeforeImageMutation(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			client, _, _ := establishedEndpointWithImage(t, "server:old")
 			drift(t, client)
-			if err := NewEnsurer(client, "local-rwx-server", "server:new").ReconcileServerImages(context.Background(), nil); err == nil {
+			if _, err := NewEnsurer(client, "local-rwx-server", "server:new").ReconcileServerImages(context.Background(), nil); err == nil {
 				t.Fatal("unsafe endpoint was upgraded")
 			}
 			dep, _ := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), ServerName("worker-a"), metav1.GetOptions{})
@@ -405,7 +406,7 @@ func TestReconcileServerImagesRejectsDedicatedEndpointDrift(t *testing.T) {
 			dep.Status.AvailableReplicas = 1
 			_, _ = client.AppsV1().Deployments("local-rwx-server").UpdateStatus(context.Background(), dep, metav1.UpdateOptions{})
 			drift(t, client, name)
-			if err := NewEnsurer(client, "local-rwx-server", "server:new").ReconcileServerImages(context.Background(), nil); err == nil {
+			if _, err := NewEnsurer(client, "local-rwx-server", "server:new").ReconcileServerImages(context.Background(), nil); err == nil {
 				t.Fatal("unsafe dedicated endpoint was upgraded")
 			}
 			dep, _ = client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), name, metav1.GetOptions{})
@@ -430,7 +431,7 @@ func TestReconcileServerImagesPreflightsFleetBeforeAnyMutation(t *testing.T) {
 	dedicated.Status.AvailableReplicas = 1
 	_, _ = client.AppsV1().Deployments("local-rwx-server").UpdateStatus(context.Background(), dedicated, metav1.UpdateOptions{})
 
-	if err := NewEnsurer(client, "local-rwx-server", "server:new").ReconcileServerImages(context.Background(), nil); err == nil {
+	if _, err := NewEnsurer(client, "local-rwx-server", "server:new").ReconcileServerImages(context.Background(), nil); err == nil {
 		t.Fatal("aggregate reconciliation did not report unsafe shared endpoint")
 	}
 	dedicated, _ = client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), dedicatedName, metav1.GetOptions{})
@@ -706,6 +707,104 @@ func TestValidateRejectsServiceExposureDrift(t *testing.T) {
 	}
 }
 
+// --recover exists to restore a missing Service. Restarting the healthy server
+// while doing it takes every volume on that node down during the one operation
+// whose job is to bring them back -- and the restart used to make the next
+// leader step (image reconciliation) see zero available replicas and exit the
+// process, so the controller crash-looped and never recovered.
+func TestRecoverRestoresTheServiceWithoutRestartingAHealthyServer(t *testing.T) {
+	client, ensurer, ip := establishedEndpointWithImage(t, "server:test")
+	name := ServerName("worker-a")
+	before, err := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := client.CoreV1().Services("local-rwx-server").Get(context.Background(), name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.Finalizers = nil
+	if _, err := client.CoreV1().Services("local-rwx-server").Update(context.Background(), svc, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.CoreV1().Services("local-rwx-server").Delete(context.Background(), name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	recovered, err := ensurer.Recover(context.Background(), "worker-a", "/data", true, ip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recovered != ip {
+		t.Fatalf("recovered ClusterIP=%s, want the recorded immutable %s", recovered, ip)
+	}
+	after, err := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(before.Spec.Template, after.Spec.Template) {
+		t.Fatalf("recovery rewrote the pod template, which forces a Recreate rollout:\nbefore=%#v\nafter=%#v", before.Spec.Template, after.Spec.Template)
+	}
+	if _, found := after.Spec.Template.Annotations[AnnotationProvisioningSince]; found {
+		t.Fatal("the mutable provisioning lease is on the pod template; every reconciliation would restart the server")
+	}
+	if _, found := after.Annotations[AnnotationProvisioningSince]; found {
+		t.Fatal("the mutable provisioning lease is on the Deployment; GarbageCollectShared reads it from the Service")
+	}
+}
+
+func TestReconcileServerImagesSkipsAnUnavailableEndpointInsteadOfStoppingTheController(t *testing.T) {
+	client, _, _ := establishedEndpointWithImage(t, "server:old")
+	down := ServerName("worker-a")
+	dep, err := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), down, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dep.Status.AvailableReplicas = 0
+	if _, err := client.AppsV1().Deployments("local-rwx-server").UpdateStatus(context.Background(), dep, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// One node being down must not stop the fleet, and must not stop the
+	// controller: the image reconcile runs at leader start, so exiting here took
+	// provisioning, GC and recovery down cluster-wide for as long as the node was.
+	skipped, err := NewEnsurer(client, "local-rwx-server", "server:new").ReconcileServerImages(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("an unavailable endpoint failed the whole fleet: %v", err)
+	}
+	if len(skipped) != 1 || skipped[0] != down {
+		t.Fatalf("skipped=%v, want the caller told about %s", skipped, down)
+	}
+	after, err := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), down, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := after.Spec.Template.Spec.Containers[0].Image; got != "server:old" {
+		t.Fatalf("image=%q; an endpoint with no available replica must not be upgraded", got)
+	}
+}
+
+// Skipping must stay narrow: unavailability is a liveness condition, drift is
+// not, and one must never mask the other.
+func TestReconcileServerImagesStillFailsClosedOnDriftBesideAnUnavailableEndpoint(t *testing.T) {
+	client, _, _ := establishedEndpointWithImage(t, "server:old")
+	dep, err := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), ServerName("worker-a"), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dep.Status.AvailableReplicas = 0
+	dep.Spec.Template.Spec.Containers[0].SecurityContext.Capabilities.Add = []corev1.Capability{"SYS_ADMIN"}
+	if _, err := client.AppsV1().Deployments("local-rwx-server").Update(context.Background(), dep, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.AppsV1().Deployments("local-rwx-server").UpdateStatus(context.Background(), dep, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewEnsurer(client, "local-rwx-server", "server:new").ReconcileServerImages(context.Background(), nil); err == nil {
+		t.Fatal("a drifted endpoint was accepted because it was also unavailable")
+	}
+}
+
 func establishedEndpoint(t *testing.T) (*fake.Clientset, *Ensurer, string) {
 	return establishedEndpointWithImage(t, "server:test")
 }
@@ -787,7 +886,7 @@ func TestReconcileServerImagesRefusesAServiceRecreatedAtANewClusterIP(t *testing
 	if ip == "10.96.7.7" {
 		t.Fatalf("fixture ClusterIP %s collides with the recorded address", ip)
 	}
-	err := NewEnsurer(client, "local-rwx-server", "server:new").ReconcileServerImages(context.Background(), recorded)
+	_, err := NewEnsurer(client, "local-rwx-server", "server:new").ReconcileServerImages(context.Background(), recorded)
 	if err == nil {
 		t.Fatal("upgrading an endpoint whose address disagrees with its PVs must fail closed")
 	}
@@ -806,7 +905,7 @@ func TestReconcileServerImagesRefusesAServiceRecreatedAtANewClusterIP(t *testing
 func TestReconcileServerImagesUpgradesWhenTheRecordedAddressMatches(t *testing.T) {
 	client, _, ip := establishedEndpointWithImage(t, "server:old")
 	recorded := map[string]string{RecordedEndpointKey("shared", "worker-a"): ip}
-	if err := NewEnsurer(client, "local-rwx-server", "server:new").ReconcileServerImages(context.Background(), recorded); err != nil {
+	if _, err := NewEnsurer(client, "local-rwx-server", "server:new").ReconcileServerImages(context.Background(), recorded); err != nil {
 		t.Fatal(err)
 	}
 	dep, err := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), ServerName("worker-a"), metav1.GetOptions{})

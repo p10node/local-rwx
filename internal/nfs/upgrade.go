@@ -31,10 +31,14 @@ func RecordedEndpointKey(mode, identity string) string {
 // that was deleted and recreated with a fresh ClusterIP while existing PVs still
 // point at the old one, so an endpoint whose live address disagrees with its PVs
 // fails preflight instead of being upgraded into a broken mount.
-func (e *Ensurer) ReconcileServerImages(ctx context.Context, recorded map[string]string) error {
+//
+// It returns the endpoints it deliberately left alone because they had no
+// available replica. Those keep their current image until the next leadership
+// acquisition; the caller is expected to say so out loud.
+func (e *Ensurer) ReconcileServerImages(ctx context.Context, recorded map[string]string) ([]string, error) {
 	deployments, err := e.client.AppsV1().Deployments(e.namespace).List(ctx, metav1.ListOptions{LabelSelector: "app.kubernetes.io/name=local-rwx-server"})
 	if err != nil {
-		return fmt.Errorf("list managed NFS server Deployments for image reconciliation: %w", err)
+		return nil, fmt.Errorf("list managed NFS server Deployments for image reconciliation: %w", err)
 	}
 	names := make([]string, 0, len(deployments.Items))
 	for i := range deployments.Items {
@@ -42,23 +46,50 @@ func (e *Ensurer) ReconcileServerImages(ctx context.Context, recorded map[string
 	}
 	sort.Strings(names)
 	var validationErrors []error
+	unavailable := map[string]bool{}
 	for i := range deployments.Items {
 		deployment := deployments.Items[i].DeepCopy()
-		if err := e.validateEndpointForImageUpgrade(ctx, deployment, recorded); err != nil {
-			validationErrors = append(validationErrors, fmt.Errorf("preflight NFS server Deployment %s before image reconciliation: %w", deployment.Name, err))
+		err := e.validateEndpointForImageUpgrade(ctx, deployment, recorded)
+		if err == nil {
+			continue
 		}
+		if isUnavailableEndpoint(err) {
+			unavailable[deployment.Name] = true
+			continue
+		}
+		validationErrors = append(validationErrors, fmt.Errorf("preflight NFS server Deployment %s before image reconciliation: %w", deployment.Name, err))
 	}
 	if err := errors.Join(validationErrors...); err != nil {
-		return err
+		return nil, err
 	}
 
+	skipped := make([]string, 0, len(unavailable))
 	var reconciliationErrors []error
 	for _, name := range names {
-		if err := e.reconcileServerImage(ctx, name, recorded); err != nil {
+		if unavailable[name] {
+			skipped = append(skipped, name)
+			continue
+		}
+		err := e.reconcileServerImage(ctx, name, recorded)
+		switch {
+		case err == nil:
+		case isUnavailableEndpoint(err):
+			// It was available at preflight and is not now, so something is
+			// rolling it out already. Leave it to the next leadership.
+			skipped = append(skipped, name)
+		default:
 			reconciliationErrors = append(reconciliationErrors, fmt.Errorf("reconcile NFS server Deployment %s image to %s: %w", name, e.image, err))
 		}
 	}
-	return errors.Join(reconciliationErrors...)
+	if err := errors.Join(reconciliationErrors...); err != nil {
+		return nil, err
+	}
+	return skipped, nil
+}
+
+func isUnavailableEndpoint(err error) bool {
+	var unavailable *unavailableEndpointError
+	return errors.As(err, &unavailable)
 }
 
 func (e *Ensurer) reconcileServerImage(ctx context.Context, name string, recorded map[string]string) error {
@@ -198,7 +229,7 @@ func (e *Ensurer) validateDedicatedEndpointForImageUpgrade(ctx context.Context, 
 		return err
 	}
 	if deployment.Status.AvailableReplicas < 1 {
-		return fmt.Errorf("dedicated Deployment %s has no available replica", deployment.Name)
+		return &unavailableEndpointError{name: deployment.Name}
 	}
 	if _, err := validator.ensureDedicatedPDB(ctx, deployment.Name, labels); err != nil {
 		return err

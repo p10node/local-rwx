@@ -668,3 +668,34 @@ Reality corrects the plan; the plan does not get to be wrong quietly.
   an empty directory, so a claim whose only access mode is read-only can never receive data;
   offering it would provision an unusable volume rather than deliver a feature. ROX becomes
   meaningful together with adoption of existing data, which is post-v0.3. §1 and §3 corrected.
+- **2026-09-03, Gate E became a claim gate** — the candidate had made itself unreleasable:
+  §9 puts real-hardware benchmarks after v0.3, while the tag workflow refused any release
+  without `docs/benchmarks.md`. Those two rules cannot both hold, and the one worth keeping is
+  the narrower one — a claim may never exceed its evidence. `docs/benchmarks.md` is now
+  mandatory either way and declares its state: `GATE_E_STATUS: NO_PUBLISHED_BENCHMARK` plus a
+  reason, with the guard verifying that no half-evidence field, no committed results file, and
+  no performance figure in `README.md` or `docs/comparison.md` accompanies it; or the four
+  owner-evidence fields, checked exactly as before. A release that publishes no number needs no
+  benchmark; the moment one appears, the evidence path applies.
+- **2026-09-03, Gate E hardware disposition** — the owner offered three hosts for measurement
+  and confirmed they are virtual machines on **one** physical host. That fails both facts §3's
+  argument rests on: the cross-node rows would never leave the box, and the three "one local
+  fsync" write paths would contend on a single device. `test/bench/run.sh` step 0 would
+  disqualify it, and describing it honestly would trip the guard's own single-host rejection, so
+  no number is published. Real-hardware benchmarks stay post-v0.3, and `docs/benchmarks.md`
+  records the reason rather than leaving the absence unexplained.
+- **2026-09-03, `--recover` crash loop found by re-running the gate** — the lifecycle e2e was
+  re-run because source had changed, and it failed at the `--recover` check with the controller
+  in `CrashLoopBackOff`. Two independent defects, neither introduced by the rescan. First,
+  recovery stamped the mutable `provisioning-since` lease into the server Deployment **and its
+  pod template**, so every reconciliation of an existing endpoint forced a Recreate rollout — an
+  outage for every consumer on that node, during the one operation whose purpose is to restore
+  service. That annotation is GC bookkeeping and `GarbageCollectShared` only ever reads it from
+  the Service, so the Deployment now carries immutable identity only. Second, an endpoint with
+  no available replica failed the whole image-reconcile fleet, and because that runs at leader
+  start the process exited: with defect one restarting the server on every attempt the loop was
+  self-perpetuating, and on its own it means one dead node stops provisioning, GC and recovery
+  cluster-wide. Unavailability is now a liveness condition — that endpoint is skipped, named in
+  a log line, and reconciled at the next leadership acquisition — while configuration drift
+  still fails the fleet before any mutation. §5's server-lifecycle section already promised that
+  an image upgrade is "a pause, not an outage"; it now is one for recovery too.

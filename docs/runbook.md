@@ -121,6 +121,20 @@ the Service at its recorded address before retrying the upgrade. A PV whose
 disagree, or two PVs recording different addresses for one endpoint, also fail
 closed: an upgrade must not pick a winner when either choice can strand a mount.
 
+Configuration drift fails the whole fleet before anything is mutated. An endpoint
+that merely has **no available replica** does not: it is left at its current
+image, named in a controller log line, and reconciled at the next leadership
+acquisition. That distinction matters because the image reconcile runs at leader
+start — treating a down node as fleet-wide drift used to exit the controller
+process, so one unavailable server stopped provisioning, garbage collection and
+recovery for the entire cluster until that node came back. After recovering such
+a node, restart the controller once to pick its endpoint up:
+
+```sh
+kubectl -n local-rwx-system logs deployment/local-rwx-controller | grep 'no available replica'
+kubectl -n local-rwx-system rollout restart deployment/local-rwx-controller
+```
+
 1. Stop or quiesce latency-sensitive writers and inventory all endpoints. The
    controller may initiate multiple Recreate rollouts in one reconciliation, so
    assume all mounted PVCs can pause concurrently:
@@ -217,17 +231,50 @@ The safe order is consumers, PVC/PVs, server endpoints, controller, namespaces. 
 ## Gate E evidence for a tagged release
 
 A tag runs `hack/gate-e-guard.sh` before anything is built or published, and it
-fails closed. No CI runner can produce these numbers: kind shares one host, so
-its cross-node latency is fiction. The owner measures on real hardware and
-commits the evidence.
+fails closed. The rule it enforces is that a claim may never exceed its
+evidence — not that every release carries benchmarks. `PLAN.md` §9 puts
+real-hardware benchmarks after v0.3, and no CI runner can produce them anyway:
+kind runs its nodes as containers on one Docker host, so its cross-node latency
+is fiction.
 
-`make bench` measures the cluster in the current kube context and writes those
-files itself, refusing to publish unless every node shows a non-rotational NVMe
-device, steal time at or below 1%, inter-node round trips at or above 0.03ms,
-and the Longhorn comparison rows were measured. `make bench-smoke` checks the
-harness without publishing. See `test/bench/README.md`.
+`docs/benchmarks.md` is therefore mandatory either way, and declares which of
+the two accepted states the release is in.
 
-The generated `docs/benchmarks.md` carries four machine-checked lines:
+### State 1 — this release publishes no performance number
+
+```text
+GATE_E_STATUS: NO_PUBLISHED_BENCHMARK
+GATE_E_REASON: <what is missing, in one sentence a reader can check>
+```
+
+The guard then refuses unless all of these hold, so the declaration cannot be
+used to smuggle a claim through:
+
+- `GATE_E_REASON` is present and non-empty.
+- No `GATE_E_HARDWARE`, `GATE_E_RESULTS`, `GATE_E_RESULTS_SHA256` or
+  `GATE_E_REPRODUCE` line is also set, and `docs/benchmarks.csv` does not exist.
+  Half-evidence reads as measured and nothing checks it.
+- Neither `docs/benchmarks.md` itself, nor `README.md`, nor
+  `docs/comparison.md` contains a performance figure: a reported percentile, a
+  latency with a sub-second unit, a throughput rate, or an "N times faster"
+  ratio. Durations in seconds are ignored, so a `--timeout=120s` in the
+  quickstart is not a claim.
+
+This is the current state of the repository, and `make gate-e` prints
+`GATE_E_NO_CLAIM_PASS` with the reason.
+
+### State 2 — the owner measured on qualifying hardware
+
+`make bench` produces this state itself. It measures the cluster in the current
+kube context and writes `docs/benchmarks.md` and `docs/benchmarks.csv` only when
+the cluster can support the claim those numbers would make: a non-rotational
+NVMe device on every node, steal time at or below one percent, inter-node round
+trips above a floor a single host cannot clear, and measured Longhorn comparison
+rows. Otherwise it still runs, still prints every number into
+`.tmp/bench/<timestamp>/`, and refuses to publish. `make bench-smoke` exercises
+the harness without publishing. See `test/bench/README.md`.
+
+The published file carries four machine-checked lines:
 
 ```text
 GATE_E_HARDWARE: 3 physical nodes, Ryzen 7 5800X, NVMe, 10GbE
@@ -240,12 +287,15 @@ The guard refuses the release unless all of these hold:
 
 - `GATE_E_HARDWARE` names at least three physical nodes and does not describe a
   single-host or emulated environment (`kind`, `minikube`, `simulated`, `TBD`,
-  and similar are rejected).
+  `single host`, and similar are rejected). It cannot detect a description that
+  is merely flattering, so read that line before committing it: if the nodes are
+  virtual machines, say so.
 - `GATE_E_RESULTS` and `GATE_E_REPRODUCE` are repository-relative paths to
   committed files, the results file is non-empty, and the reproduction script is
   executable so a reader can re-run it.
 - `GATE_E_RESULTS_SHA256` matches the results file, which is what stops the prose
   and the numbers drifting apart.
 
-Run `make gate-e` locally to check the evidence before tagging. Prose in the
-README or `docs/comparison.md` may cite these numbers only once the guard passes.
+Run `make gate-e` locally to check either state before tagging. Prose in the
+README or `docs/comparison.md` may cite numbers only once the evidence path
+passes.
