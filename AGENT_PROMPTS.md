@@ -203,26 +203,74 @@ Postgres/SQLite fsync and locking hazards over NFS).
 ## W4 — Benchmark harness (blocks v0.3.0)
 
 ```text
-GOAL: replace PLAN.md §3's hypothesis table with measured numbers, or correct the plan
-where reality disagrees. Depends on W1 + W3.
+GOAL: produce Gate E evidence — replace PLAN.md §3's hypothesis table with measured numbers,
+or correct §3 where reality disagrees. Gate E is the ONLY remaining blocker on v0.3.0;
+everything else on the candidate is green. Depends on W1 + W3, both merged.
+
+STEP 0 — QUALIFY THE HARDWARE BEFORE MEASURING ANYTHING. Report and STOP if it fails.
+
+The product's central claim (PLAN.md §3) is "one local fsync" versus Longhorn's "fsync on
+every replica, ack = slowest one". Three things break that measurement, in order of how
+badly:
+
+1. Storage that is not node-local. If the node's disk is network block storage (Ceph, EBS
+   and equivalents), the "local" fsync is already a network round trip and the write/fsync
+   row measures nothing real. Verify per node:
+     lsblk -d -o NAME,ROTA,MODEL,TRAN     # expect TRAN=nvme, ROTA=0, not a virtual model
+     cat /sys/block/<dev>/queue/rotational
+2. Shared or burstable vCPU. The deliverable is p99, and steal time is p99 noise. Verify
+   under load on every node:
+     vmstat 1 30                          # the st column must stay ~0
+3. Nodes sharing one physical host. Then "cross-node" traffic never leaves the box and the
+   run is kind with extra steps. Verify pairwise:
+     ping -c 100 -i 0.01 <other node>     # same-host is typically <0.05ms; suspect it
+
+Virtual machines are acceptable if and only if all three hold. Bare metal removes all three
+at once and is the safer choice. Also required: root on each node (drop_caches), nfs-common
+or nfs-utils on all three, open-iscsi for Longhorn, and roughly 100GB free per node.
 
 BUILD test/bench/:
-- One script, one command, running on a 3-node cluster (kind for smoke, real nodes for
-  published numbers). Records cluster facts: node hardware, kernel, CNI, disk model.
-- Matrix: hostPath (ceiling) | local-path | local-rwx shared | local-rwx dedicated |
-  Longhorn RWX 3 replicas | Longhorn RWX 1 replica. The 1-replica row isolates NFS overhead
-  from replication cost — do not omit it, it is what makes the comparison honest.
+- One executable entrypoint, one command, committed. It must record cluster facts into the
+  results automatically: node model, kernel, CNI, disk model and transport, vCPU type, and
+  the measured inter-node RTT and steal time from step 0. A reader must be able to judge the
+  hardware from the results file alone.
+- Matrix: hostPath (ceiling) | local-path (RWO floor) | local-rwx shared | Longhorn RWX 3
+  replicas | Longhorn RWX 1 replica. The 1-replica row isolates NFS overhead from
+  replication cost — do not omit it, it is what makes the comparison honest.
+- `mode: dedicated` is DESCOPED from the supported surface and is off by default. Measure it
+  only if you also label the row experimental and note that it required --enable-dedicated.
+  Never present it as a supported mode or as an isolation boundary.
 - Workloads: fio 4k randread, 4k randwrite, 1M seqread, iodepth 1 and 32, with
-  --latency_percentiles; plus a small-file metadata test.
+  --latency_percentiles; plus a small-file metadata test (ls -R over 100k files).
 - Placement: consumer on the data node AND on a remote node. Report both.
 - Cold-cache discipline: drop_caches between runs, on both client and server. Also run a
   deliberately warm-cache pass — the cache-hit row where local-rwx and Longhorn are equal
   must be published, not hidden.
 - Report p50/p95/p99. Never report averages.
+- Emit machine-readable results (CSV) alongside the prose.
 
-DELIVERABLE: docs/benchmarks.md — methodology, raw results, and the reproduction command.
-If the numbers contradict PLAN.md §3's predictions, update §3 and say plainly that the
-prediction was wrong. The credibility of this project rests on that table being trustworthy.
+DELIVERABLE — it must satisfy the Gate E guard, which the tag workflow runs first:
+- docs/benchmarks.md with methodology, the results table, and these four exact lines:
+    GATE_E_HARDWARE: <node count, CPU, disk, network, and how step 0 was verified>
+    GATE_E_RESULTS: <repo-relative path to the committed CSV>
+    GATE_E_RESULTS_SHA256: <sha256 of that file>
+    GATE_E_REPRODUCE: test/bench/run.sh
+- `make gate-e` must exit 0. Read docs/runbook.md "Gate E evidence for a tagged release"
+  for the exact contract before you start.
+- Describe the hardware truthfully. The guard rejects kind, minikube, simulated and similar,
+  but it cannot detect a dishonest description — if the nodes are VMs, say VMs, and do not
+  write the word "physical".
+
+RULES SPECIFIC TO THIS WORKER:
+- kind is for smoke-testing the harness only. A kind result must never be written into
+  docs/benchmarks.md, cited anywhere, or described as a benchmark.
+- If the hardware does not qualify, or you cannot get it, publish NOTHING: leave PLAN.md §3
+  marked as prediction and report the absence plainly. Do not soften it into "approximate"
+  or "indicative" numbers. Stopping with no numbers is a correct outcome here.
+- If the numbers contradict PLAN.md §3's predictions, update §3, add a §14 changelog line,
+  and say plainly that the prediction was wrong. The credibility of this project rests on
+  that table being trustworthy.
+- Nothing outward-facing: no push, no tags, no publishing images or charts.
 ```
 
 ## W5 — Reviewer (run per PR)
