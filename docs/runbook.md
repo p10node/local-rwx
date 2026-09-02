@@ -110,6 +110,17 @@ identity, security context, hostPath, affinity, probes, and lifecycle contract
 before changing only the server image. Standby replicas do not reconcile images,
 run GC/recovery, or provision volumes.
 
+Preflight also reconciles each live Service ClusterIP against the immutable
+address its managed PVs already mount, rather than against the Service's own
+current value. A Service that was deleted and recreated is allocated a fresh
+ClusterIP while existing PVs still point at the old one; upgrading it would leave
+those mounts broken. That endpoint fails preflight with both addresses named, the
+whole fleet is left untouched, and the fix is `--recover` (see below) to restore
+the Service at its recorded address before retrying the upgrade. A PV whose
+`local-rwx.p10node.io/service-cluster-ip` annotation and `spec.nfs.server`
+disagree, or two PVs recording different addresses for one endpoint, also fail
+closed: an upgrade must not pick a winner when either choice can strand a mount.
+
 1. Stop or quiesce latency-sensitive writers and inventory all endpoints. The
    controller may initiate multiple Recreate rollouts in one reconciliation, so
    assume all mounted PVCs can pause concurrently:

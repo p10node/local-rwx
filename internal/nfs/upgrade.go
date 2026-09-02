@@ -13,12 +13,25 @@ import (
 	"k8s.io/client-go/util/retry"
 )
 
+// RecordedEndpointKey names an endpoint the way managed PVs identify it, so an
+// upgrade can reconcile a live Service against the immutable address its PVs
+// already mount. Shared endpoints are keyed by node, dedicated ones by PV.
+func RecordedEndpointKey(mode, identity string) string {
+	return mode + "/" + identity
+}
+
 // ReconcileServerImages is the explicit release-upgrade path. Provisioning
 // validation remains read-only so creating another PVC never restarts a live
 // server. The complete fleet is preflighted before the first mutation so an
 // unsafe endpoint cannot leave a partially upgraded fleet. Each conflict retry
 // fetches and validates the endpoint again before its image-only update.
-func (e *Ensurer) ReconcileServerImages(ctx context.Context) error {
+//
+// recorded maps RecordedEndpointKey to the ClusterIP that managed PVs already
+// mount. Validating a Service against its own address would accept a Service
+// that was deleted and recreated with a fresh ClusterIP while existing PVs still
+// point at the old one, so an endpoint whose live address disagrees with its PVs
+// fails preflight instead of being upgraded into a broken mount.
+func (e *Ensurer) ReconcileServerImages(ctx context.Context, recorded map[string]string) error {
 	deployments, err := e.client.AppsV1().Deployments(e.namespace).List(ctx, metav1.ListOptions{LabelSelector: "app.kubernetes.io/name=local-rwx-server"})
 	if err != nil {
 		return fmt.Errorf("list managed NFS server Deployments for image reconciliation: %w", err)
@@ -31,7 +44,7 @@ func (e *Ensurer) ReconcileServerImages(ctx context.Context) error {
 	var validationErrors []error
 	for i := range deployments.Items {
 		deployment := deployments.Items[i].DeepCopy()
-		if err := e.validateEndpointForImageUpgrade(ctx, deployment); err != nil {
+		if err := e.validateEndpointForImageUpgrade(ctx, deployment, recorded); err != nil {
 			validationErrors = append(validationErrors, fmt.Errorf("preflight NFS server Deployment %s before image reconciliation: %w", deployment.Name, err))
 		}
 	}
@@ -41,20 +54,20 @@ func (e *Ensurer) ReconcileServerImages(ctx context.Context) error {
 
 	var reconciliationErrors []error
 	for _, name := range names {
-		if err := e.reconcileServerImage(ctx, name); err != nil {
+		if err := e.reconcileServerImage(ctx, name, recorded); err != nil {
 			reconciliationErrors = append(reconciliationErrors, fmt.Errorf("reconcile NFS server Deployment %s image to %s: %w", name, e.image, err))
 		}
 	}
 	return errors.Join(reconciliationErrors...)
 }
 
-func (e *Ensurer) reconcileServerImage(ctx context.Context, name string) error {
+func (e *Ensurer) reconcileServerImage(ctx context.Context, name string, recorded map[string]string) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		deployment, err := e.client.AppsV1().Deployments(e.namespace).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
 			return err
 		}
-		if err := e.validateEndpointForImageUpgrade(ctx, deployment); err != nil {
+		if err := e.validateEndpointForImageUpgrade(ctx, deployment, recorded); err != nil {
 			return err
 		}
 		if deployment.Spec.Template.Spec.Containers[0].Image == e.image {
@@ -66,7 +79,7 @@ func (e *Ensurer) reconcileServerImage(ctx context.Context, name string) error {
 	})
 }
 
-func (e *Ensurer) validateEndpointForImageUpgrade(ctx context.Context, deployment *appsv1.Deployment) error {
+func (e *Ensurer) validateEndpointForImageUpgrade(ctx context.Context, deployment *appsv1.Deployment, recorded map[string]string) error {
 	name := deployment.Name
 	if deployment.DeletionTimestamp != nil {
 		return fmt.Errorf("managed NFS server Deployment %s is being deleted; finish or cancel deletion before upgrading", name)
@@ -84,15 +97,15 @@ func (e *Ensurer) validateEndpointForImageUpgrade(ctx context.Context, deploymen
 	}
 	switch mode {
 	case "shared":
-		return e.validateSharedEndpointForImageUpgrade(ctx, deployment)
+		return e.validateSharedEndpointForImageUpgrade(ctx, deployment, recorded)
 	case "dedicated":
-		return e.validateDedicatedEndpointForImageUpgrade(ctx, deployment)
+		return e.validateDedicatedEndpointForImageUpgrade(ctx, deployment, recorded)
 	default:
 		return fmt.Errorf("refuse to upgrade NFS server Deployment %s with unknown mode %q", name, mode)
 	}
 }
 
-func (e *Ensurer) validateSharedEndpointForImageUpgrade(ctx context.Context, deployment *appsv1.Deployment) error {
+func (e *Ensurer) validateSharedEndpointForImageUpgrade(ctx context.Context, deployment *appsv1.Deployment, recorded map[string]string) error {
 	nodeName := deployment.Annotations[AnnotationNode]
 	hostPath := deployment.Annotations[AnnotationPath]
 	rootSquash, err := canonicalBoolAnnotation(deployment.Annotations[AnnotationSquash])
@@ -106,7 +119,11 @@ func (e *Ensurer) validateSharedEndpointForImageUpgrade(ctx context.Context, dep
 	if err != nil {
 		return fmt.Errorf("get shared Service %s before image upgrade: %w", deployment.Name, err)
 	}
-	if err := validateService(svc, nodeName, hostPath, rootSquash, svc.Spec.ClusterIP); err != nil {
+	expectedIP, err := expectedEndpointIP(recorded, RecordedEndpointKey("shared", nodeName), svc.Spec.ClusterIP, deployment.Name)
+	if err != nil {
+		return err
+	}
+	if err := validateService(svc, nodeName, hostPath, rootSquash, expectedIP); err != nil {
 		return err
 	}
 	pdb, err := e.client.PolicyV1().PodDisruptionBudgets(e.namespace).Get(ctx, deployment.Name, metav1.GetOptions{})
@@ -144,7 +161,7 @@ func prepareSharedDeploymentForImageUpgrade(deployment *appsv1.Deployment, nodeN
 	return nil
 }
 
-func (e *Ensurer) validateDedicatedEndpointForImageUpgrade(ctx context.Context, deployment *appsv1.Deployment) error {
+func (e *Ensurer) validateDedicatedEndpointForImageUpgrade(ctx context.Context, deployment *appsv1.Deployment, recorded map[string]string) error {
 	pvName := deployment.Annotations[annotationDedicatedPV]
 	nodeName := deployment.Annotations[AnnotationNode]
 	rootPath := deployment.Annotations[AnnotationPath]
@@ -168,8 +185,14 @@ func (e *Ensurer) validateDedicatedEndpointForImageUpgrade(ctx context.Context, 
 		annotationDedicatedPV:   pvName,
 		annotationDedicatedFSID: strconv.FormatUint(fsid, 10),
 	}
-	if _, _, err := validator.ensureDedicatedService(ctx, deployment.Name, labels, annotations); err != nil {
+	svc, _, err := validator.ensureDedicatedService(ctx, deployment.Name, labels, annotations)
+	if err != nil {
 		return err
+	}
+	if svc != nil {
+		if _, err := expectedEndpointIP(recorded, RecordedEndpointKey("dedicated", pvName), svc.Spec.ClusterIP, deployment.Name); err != nil {
+			return err
+		}
 	}
 	if _, err := validator.ensureDedicatedDeployment(ctx, deployment.Name, labels, annotations, nodeName, dedicatedHostPath(rootPath, pvName), rootSquash, uint16(fsid)); err != nil {
 		return err
@@ -184,6 +207,20 @@ func (e *Ensurer) validateDedicatedEndpointForImageUpgrade(ctx context.Context, 
 		return err
 	}
 	return nil
+}
+
+// expectedEndpointIP fails closed when the live Service address disagrees with
+// the immutable address managed PVs already mount. An endpoint no PV references
+// has nothing to strand, so its own address is authoritative.
+func expectedEndpointIP(recorded map[string]string, key, liveClusterIP, name string) (string, error) {
+	pvIP, found := recorded[key]
+	if !found {
+		return liveClusterIP, nil
+	}
+	if pvIP != liveClusterIP {
+		return "", fmt.Errorf("endpoint %s serves ClusterIP %s but its managed PVs mount the immutable address %s; the Service was recreated with a new address, so restore it with --recover before upgrading rather than upgrading into a broken mount", name, liveClusterIP, pvIP)
+	}
+	return pvIP, nil
 }
 
 func canonicalBoolAnnotation(raw string) (bool, error) {

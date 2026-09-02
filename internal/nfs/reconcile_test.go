@@ -283,7 +283,7 @@ func TestEnsureExistingServerDoesNotApplyImageDriftOnProvisioningPath(t *testing
 func TestReconcileServerImagesUpdatesExistingManagedDeployment(t *testing.T) {
 	client, _, _ := establishedEndpointWithImage(t, "server:old")
 	upgrader := NewEnsurer(client, "local-rwx-server", "server:new")
-	if err := upgrader.ReconcileServerImages(context.Background()); err != nil {
+	if err := upgrader.ReconcileServerImages(context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
 	dep, err := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), ServerName("worker-a"), metav1.GetOptions{})
@@ -304,7 +304,7 @@ func TestReconcileServerImagesMigratesExactV010SharedShapeAtomically(t *testing.
 	if _, err := client.AppsV1().Deployments("local-rwx-server").Update(context.Background(), dep, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := NewEnsurer(client, "local-rwx-server", "server:new").ReconcileServerImages(context.Background()); err != nil {
+	if err := NewEnsurer(client, "local-rwx-server", "server:new").ReconcileServerImages(context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
 	dep, _ = client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), name, metav1.GetOptions{})
@@ -354,7 +354,7 @@ func TestReconcileServerImagesRejectsDriftBeforeImageMutation(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			client, _, _ := establishedEndpointWithImage(t, "server:old")
 			drift(t, client)
-			if err := NewEnsurer(client, "local-rwx-server", "server:new").ReconcileServerImages(context.Background()); err == nil {
+			if err := NewEnsurer(client, "local-rwx-server", "server:new").ReconcileServerImages(context.Background(), nil); err == nil {
 				t.Fatal("unsafe endpoint was upgraded")
 			}
 			dep, _ := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), ServerName("worker-a"), metav1.GetOptions{})
@@ -405,7 +405,7 @@ func TestReconcileServerImagesRejectsDedicatedEndpointDrift(t *testing.T) {
 			dep.Status.AvailableReplicas = 1
 			_, _ = client.AppsV1().Deployments("local-rwx-server").UpdateStatus(context.Background(), dep, metav1.UpdateOptions{})
 			drift(t, client, name)
-			if err := NewEnsurer(client, "local-rwx-server", "server:new").ReconcileServerImages(context.Background()); err == nil {
+			if err := NewEnsurer(client, "local-rwx-server", "server:new").ReconcileServerImages(context.Background(), nil); err == nil {
 				t.Fatal("unsafe dedicated endpoint was upgraded")
 			}
 			dep, _ = client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), name, metav1.GetOptions{})
@@ -430,7 +430,7 @@ func TestReconcileServerImagesPreflightsFleetBeforeAnyMutation(t *testing.T) {
 	dedicated.Status.AvailableReplicas = 1
 	_, _ = client.AppsV1().Deployments("local-rwx-server").UpdateStatus(context.Background(), dedicated, metav1.UpdateOptions{})
 
-	if err := NewEnsurer(client, "local-rwx-server", "server:new").ReconcileServerImages(context.Background()); err == nil {
+	if err := NewEnsurer(client, "local-rwx-server", "server:new").ReconcileServerImages(context.Background(), nil); err == nil {
 		t.Fatal("aggregate reconciliation did not report unsafe shared endpoint")
 	}
 	dedicated, _ = client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), dedicatedName, metav1.GetOptions{})
@@ -777,4 +777,43 @@ func fakeWithServiceIPs() *fake.Clientset {
 		return true, svc, nil
 	})
 	return client
+}
+
+func TestReconcileServerImagesRefusesAServiceRecreatedAtANewClusterIP(t *testing.T) {
+	client, _, ip := establishedEndpointWithImage(t, "server:old")
+	// The Service was deleted and recreated, so it now serves a fresh address
+	// while every existing PV still mounts the old one.
+	recorded := map[string]string{RecordedEndpointKey("shared", "worker-a"): "10.96.7.7"}
+	if ip == "10.96.7.7" {
+		t.Fatalf("fixture ClusterIP %s collides with the recorded address", ip)
+	}
+	err := NewEnsurer(client, "local-rwx-server", "server:new").ReconcileServerImages(context.Background(), recorded)
+	if err == nil {
+		t.Fatal("upgrading an endpoint whose address disagrees with its PVs must fail closed")
+	}
+	if !strings.Contains(err.Error(), "10.96.7.7") || !strings.Contains(err.Error(), "--recover") {
+		t.Fatalf("error=%v, want the recorded PV address and the --recover remedy", err)
+	}
+	dep, getErr := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), ServerName("worker-a"), metav1.GetOptions{})
+	if getErr != nil {
+		t.Fatal(getErr)
+	}
+	if got := dep.Spec.Template.Spec.Containers[0].Image; got != "server:old" {
+		t.Fatalf("server image=%q after a failed preflight, want the fleet left untouched at server:old", got)
+	}
+}
+
+func TestReconcileServerImagesUpgradesWhenTheRecordedAddressMatches(t *testing.T) {
+	client, _, ip := establishedEndpointWithImage(t, "server:old")
+	recorded := map[string]string{RecordedEndpointKey("shared", "worker-a"): ip}
+	if err := NewEnsurer(client, "local-rwx-server", "server:new").ReconcileServerImages(context.Background(), recorded); err != nil {
+		t.Fatal(err)
+	}
+	dep, err := client.AppsV1().Deployments("local-rwx-server").Get(context.Background(), ServerName("worker-a"), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := dep.Spec.Template.Spec.Containers[0].Image; got != "server:new" {
+		t.Fatalf("server image=%q, want server:new", got)
+	}
 }

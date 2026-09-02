@@ -135,7 +135,13 @@ func main() {
 			ctrl.Log.Info("recovered immutable NFS endpoints from PV annotations")
 			return nil
 		},
-		reconcileImages: servers.ReconcileServerImages,
+		reconcileImages: func(leaderCtx context.Context) error {
+			recorded, err := provisioner.RecordedEndpointIPs(leaderCtx, client)
+			if err != nil {
+				return fmt.Errorf("read immutable endpoint addresses from managed PVs: %w", err)
+			}
+			return servers.ReconcileServerImages(leaderCtx, recorded)
+		},
 		runGC: func(leaderCtx context.Context) {
 			runSharedServerGC(leaderCtx, sharedServerGCInterval, sharedServerGCGrace, servers, time.Now, func(err error) {
 				ctrl.Log.Error(err, "garbage collect idle shared NFS endpoints")

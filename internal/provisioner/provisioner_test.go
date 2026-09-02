@@ -501,3 +501,50 @@ func TestDeleteDedicatedVolumeSucceedsWhenModeIsDisabled(t *testing.T) {
 		t.Fatalf("dedicated endpoint cleanup calls=%d, want 1", server.dedicatedDeletes)
 	}
 }
+
+func TestRecordedEndpointIPsKeysSharedByNodeAndDedicatedByPV(t *testing.T) {
+	dedicated := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "pvc-ded", Annotations: map[string]string{
+		AnnotationProvisioner: ProvisionerName,
+		AnnotationMode:        "dedicated",
+		AnnotationNode:        "worker-b",
+		AnnotationServiceIP:   "10.96.2.50",
+	}}, Spec: corev1.PersistentVolumeSpec{PersistentVolumeSource: corev1.PersistentVolumeSource{NFS: &corev1.NFSVolumeSource{Server: "10.96.2.50", Path: "/export"}}}}
+	hostpath := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "pvc-hp", Annotations: map[string]string{
+		AnnotationProvisioner: ProvisionerName,
+		AnnotationMode:        "hostpath",
+		AnnotationNode:        "worker-c",
+	}}}
+	foreign := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "someone-else"}}
+	client := fake.NewSimpleClientset(existingPVForProvision("worker-a", "10.96.1.44"), dedicated, hostpath, foreign)
+
+	recorded, err := RecordedEndpointIPs(context.Background(), client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"shared/worker-a": "10.96.1.44", "dedicated/pvc-ded": "10.96.2.50"}
+	if len(recorded) != len(want) {
+		t.Fatalf("recorded=%v, want %v", recorded, want)
+	}
+	for key, ip := range want {
+		if recorded[key] != ip {
+			t.Fatalf("recorded[%q]=%q, want %q", key, recorded[key], ip)
+		}
+	}
+}
+
+func TestRecordedEndpointIPsFailsClosedOnInconsistentBookkeeping(t *testing.T) {
+	drifted := existingPVForProvision("worker-a", "10.96.1.44")
+	// The recorded annotation and the address the kernel actually mounts disagree;
+	// picking either one could strand a live mount, so the upgrade must not choose.
+	drifted.Spec.NFS.Server = "10.96.9.9"
+	if _, err := RecordedEndpointIPs(context.Background(), fake.NewSimpleClientset(drifted)); err == nil {
+		t.Fatal("a PV whose annotation and spec.nfs.server disagree must fail closed")
+	}
+
+	first := existingPVForProvision("worker-a", "10.96.1.44")
+	second := existingPVForProvision("worker-a", "10.96.5.5")
+	second.Name = "second"
+	if _, err := RecordedEndpointIPs(context.Background(), fake.NewSimpleClientset(first, second)); err == nil {
+		t.Fatal("PVs recording conflicting addresses for one endpoint must fail closed")
+	}
+}
