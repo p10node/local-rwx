@@ -669,3 +669,113 @@ both image names, both StorageClass names, and the `local-rwx.p10node.io` API gr
 before anything is published; renaming after a release strands users.
 
 No commit beyond the local branch, and no tag, image, chart, or release has been published.
+
+### First install on real nodes — 2026-09-03
+
+The owner opened SSH to the three hosts. They are x86-64 KVM guests, Ubuntu 24.04.4, kernel
+6.8.0-138, 4 vCPU, 5.8 GiB RAM, one 15 GiB **rotational** `QEMU HARDDISK` each, on one physical
+host. A three-node k3s 1.36.4 cluster was built on them (flannel VXLAN, kube-proxy iptables),
+images cross-built for `linux/amd64` and imported into each node's containerd, and
+`deploy/manifest/local-rwx.yaml` applied unchanged.
+
+This is the project's first install outside kind, and it found two defects that kind cannot
+reproduce, because `test/e2e/run.sh` installs `nfs-common` as a setup step and therefore never
+boots a stock node.
+
+#### The zero-config install could not provision anything
+
+The nodes started without an NFS client, which is the state a real Ubuntu node is in. The
+agent behaved exactly as `PLAN.md` §10 promises:
+
+```text
+NODE       TYPE      REASON                 MSG
+s5-rwx-1   Warning   NFSClientUnavailable   mount.nfs is missing; install nfs-common (Debian/Ubuntu) or nfs-utils (RHEL/Fedora) on this node
+s5-rwx-2   Warning   NFSClientUnavailable   ...
+s5-rwx-3   Warning   NFSClientUnavailable   ...
+```
+
+Free bytes were zeroed, the floor refused placement, no PV was created, and no mount hung.
+Then `apt-get install nfs-common` was run on all three nodes — and nothing changed:
+
+```text
+s5-rwx-1 mount.nfs=/usr/sbin/mount.nfs nfs4=0
+s5-rwx-2 mount.nfs=/usr/sbin/mount.nfs nfs4=0
+s5-rwx-3 mount.nfs=/usr/sbin/mount.nfs nfs4=0
+```
+
+`/proc/filesystems` lists `nfs4` only once the module is loaded, and the kernel loads it on the
+first real mount. `modprobe nfsv4` made it appear. So the preflight was calling a fully capable
+node unsupported, and the free-space floor was then refusing every volume on the cluster: a
+zero-config installer that provisions nothing on the distribution its own troubleshooting guide
+targets. The preflight now also accepts an `nfsv4` module installed for the running kernel,
+read through the agent's existing read-only `/proc` and `/usr` mounts. It still loads nothing.
+
+#### The failure was reported as the wrong problem
+
+Because a failed preflight is signalled by publishing zero free bytes, the PVC said this on
+nodes with 13 GB free:
+
+```text
+Warning  NoStorageNode  no eligible storage node reports at least 1073741824 free bytes;
+                        free disk space, lower StorageClass parameter minFreeBytes, or repair
+                        the local-rwx agent
+```
+
+The agent now publishes the reason on its lease and clears it on recovery, and placement quotes
+it. Verified live by hiding `mount.nfs` on one node:
+
+```text
+Warning  NoStorageNode  requested node "s5-rwx-2" cannot be used: node s5-rwx-2 failed its
+                        local-rwx node preflight: mount.nfs is missing; install nfs-common
+                        (Debian/Ubuntu) or nfs-utils (RHEL/Fedora) on this node
+```
+
+Restoring the file cleared the reason within one agent tick and the blocked PVC bound on that
+node with no operator action.
+
+#### What the real cluster proved
+
+- **Zero-config install works on k3s.** One manifest, both StorageClasses, agent and controller
+  Ready. `/sbin` being a symlink to `/usr/sbin` under usrmerge did not break the agent's
+  `hostPath: {type: Directory}` mounts.
+- **§5.1 holds outside kind.** `ClusterIP:2049` is reachable from the **host network namespace**
+  on all three nodes, and the Service DNS name is *not* resolvable there. That is the whole
+  reason `PV.spec.nfs.server` records an address.
+- **Cross-node RWX.** Two consumers, both on nodes remote from the data node, shared one PVC.
+  The client mount was
+  `10.43.154.17:/export/pvc-... type nfs4 (rw,noatime,nodiratime,vers=4.1,...,hard,proto=tcp,sec=sys)`
+  — the StorageClass options reached the kernel unchanged.
+- **Server restart is a pause.** FSID `14874` before and after, reads resumed, a write
+  succeeded, both consumer pod UIDs and restart counts unchanged, and no `ESTALE` in pod logs or
+  `dmesg`.
+- **hostpath WFFC.** A 3-replica StatefulSet got three distinct PVs, one per node, each PV's
+  node affinity matching where the scheduler actually placed its pod.
+
+#### Gate E, measured rather than argued
+
+`test/bench/run.sh --smoke` was run against the cluster. Step 0 disqualified it on evidence:
+
+```text
+DISQUALIFIED: s5-rwx-1 has no non-rotational nvme device; a network block device makes the local-fsync comparison meaningless
+DISQUALIFIED: s5-rwx-1 shows 4% steal time; p99 would measure the neighbours
+DISQUALIFIED: s5-rwx-2 has no non-rotational nvme device; ...
+DISQUALIFIED: s5-rwx-3 has no non-rotational nvme device; ...
+hardware NOT qualified — results will not be publishable
+```
+
+The declaration in `docs/benchmarks.md` is therefore backed by measurement, not by the owner's
+description alone.
+
+Two things about the harness itself came out of this run:
+
+1. **It had never measured anything.** Every `fio` JSON in every recorded run, including the
+   ones committed under `.tmp/`, was zero bytes: `--latency_percentiles=1` is not a fio option
+   and fio 3.39 exits on it. Gate E therefore had a second blocker that had never surfaced,
+   because the harness had only ever run on hardware step 0 rejected first. With the flag
+   removed the first job produced a 6747-byte JSON and a real row.
+2. **Its round-trip check cannot see co-located VMs.** The three guests measured 0.47ms between
+   each other, well above the 0.03ms floor. Only the disk and steal checks caught this cluster.
+   `test/bench/README.md` no longer implies otherwise.
+
+Numbers from this cluster are development observations on disqualified hardware. They are not
+published, not quoted, and not benchmark results.
