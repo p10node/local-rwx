@@ -699,3 +699,29 @@ Reality corrects the plan; the plan does not get to be wrong quietly.
   a log line, and reconciled at the next leadership acquisition — while configuration drift
   still fails the fleet before any mutation. §5's server-lifecycle section already promised that
   an image upgrade is "a pause, not an outage"; it now is one for recovery too.
+- **2026-09-03, first install on real nodes** — three x86-64 KVM guests running Ubuntu 24.04.4
+  under k3s 1.36.4 exposed two defects that kind structurally cannot reproduce, because the e2e
+  harness installs `nfs-common` as a setup step and therefore never boots a stock node. First,
+  a fresh Debian/Ubuntu node with `nfs-common` installed registers no `nfs4` in
+  `/proc/filesystems` until something loads the module, and the kernel autoloads it on the first
+  real mount; the preflight read that absence as "no NFSv4 support", zeroed the node's free
+  bytes, and left every PVC on the cluster Pending. Zero-config install on the distro §10 tells
+  people to use could provision nothing. The preflight now also accepts an `nfsv4` module
+  installed for the running kernel. Second, because a failed preflight is signalled by
+  publishing zero free bytes, the PVC blamed disk space on nodes with 13 GB free; the agent now
+  publishes the reason on its lease and placement quotes it. §10's "highest support-load risk"
+  line stands, and this is what it looks like in practice.
+- **2026-09-03, the benchmark harness had never measured anything** — every `fio` JSON in every
+  recorded run of `test/bench/` was zero bytes. `--latency_percentiles=1` is not a fio option;
+  fio 3.39 rejects it and emits `clat_ns.percentile` by default. So Gate E had a second,
+  independent blocker nobody had seen: even on qualifying hardware the harness would have
+  refused to publish because every job failed. It had only ever run on hardware disqualified in
+  step 0, so the failures never became the reason it stopped. §3's tooling line is unchanged;
+  the harness now produces the numbers it promised.
+- **2026-09-03, the harness cannot detect co-located VMs** — its inter-node round-trip floor is
+  a lower bound, not a proof of separate machines. Three KVM guests on one physical host
+  measured 0.47ms between each other, comfortably above the 0.03ms floor, while the rotational
+  disk and 2% steal checks correctly disqualified the cluster. Nothing running inside a guest
+  can see through a hypervisor's virtual network, so co-location stays an operator assertion in
+  `GATE_E_HARDWARE`, which `hack/gate-e-guard.sh` rejects when it names a single host.
+  `test/bench/README.md` no longer implies the round-trip check proves anything more.

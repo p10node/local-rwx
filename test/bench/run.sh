@@ -170,7 +170,11 @@ vmstat 1 6 | tail -1'
   esac
 done
 
-# 3. distinct hosts, judged by inter-node RTT
+# 3. a floor on inter-node RTT. This catches co-located containers (kind), not
+#    co-located VMs: three KVM guests on one host measured 0.47ms between each
+#    other, well above this floor. Nothing inside a guest can see through the
+#    hypervisor's virtual network, so separate machines stay an operator
+#    assertion that hack/gate-e-guard.sh checks in GATE_E_HARDWARE.
 first=${nodes[0]}
 others=$(kc get nodes -o jsonpath='{range .items[*]}{.status.addresses[?(@.type=="InternalIP")].address} {end}')
 rtt_script="apk add --no-cache iputils >/dev/null 2>&1
@@ -268,6 +272,11 @@ EOF
 
 # fio_run STORAGE PLACEMENT CACHE WORKLOAD CONCURRENCY POD DATANODE CLIENTNODE
 #
+# fio emits clat_ns.percentile in its JSON output by default; there is no
+# --latency_percentiles option, and passing one fails the job outright. Every
+# recorded run of this harness before 2026-09-03 wrote a zero-byte JSON for
+# every job because of it, so the harness had never produced a measurement.
+#
 # Buffered IO on purpose. The client page cache is the thing under test — it is
 # where local-rwx and Longhorn are supposed to be equal, and O_DIRECT would erase
 # the warm row entirely. Buffered IO also makes an async queue depth meaningless,
@@ -291,7 +300,7 @@ fio_run() {
     --name="$workload" --directory=/data --filename="bench.$workload" \
     --rw="$rw" --bs="$bs" --size="$size" --numjobs="$concurrency" \
     --ioengine=psync --direct=0 --runtime="$runtime" --time_based \
-    --group_reporting --latency_percentiles=1 --output-format=json \
+    --group_reporting --output-format=json \
     >"$json" 2>"$errlog" || {
       note "fio FAILED: $storage/$placement/$cache/$workload/n$concurrency — see $errlog"
       sed 's/^/     /' "$errlog" >&2

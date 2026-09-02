@@ -17,9 +17,17 @@ step 0 before anything is measured:
 |---|---|
 | A non-rotational NVMe device on every node | The product's claim is *one local fsync* against Longhorn's *fsync on every replica*. On network block storage the "local" fsync is already a network round trip, so the write row measures nothing real. |
 | Steal time at or below 1% | The deliverable is p99. On a shared or burstable vCPU, p99 measures the neighbours. |
-| Inter-node round trip at or above 0.03ms | Below that the nodes are probably on one host, and "cross-node" traffic never leaves the box. That is kind with extra steps. |
+| Inter-node round trip at or above 0.03ms | Below that the nodes are certainly sharing a host, and "cross-node" traffic never leaves the box. That is kind with extra steps. |
 
 Virtual machines pass if all three hold. Bare metal removes all three at once.
+
+**The round-trip check is a floor, not a proof of separate machines.** Measured on three
+KVM guests on one physical host: 0.47ms between guests, comfortably above the floor, while
+the two disk checks correctly disqualified the cluster. The check catches co-located
+*containers*, which is what kind is; it cannot see through a hypervisor's virtual network.
+Nothing running inside a guest can, so co-location is the one qualification the operator has
+to assert honestly in `GATE_E_HARDWARE` — and `hack/gate-e-guard.sh` rejects a description
+that admits to a single host.
 
 It also refuses to publish without the Longhorn rows: a comparison that measures only our own
 side is not a comparison.
