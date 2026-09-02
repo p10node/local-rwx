@@ -170,6 +170,87 @@ func failOnNodeWrites(t *testing.T, client *fake.Clientset) {
 	}
 }
 
+// A stock Debian or Ubuntu node with nfs-common installed registers no nfs4
+// until something loads the module, and the kernel loads it on the first real
+// mount. Calling that node unsupported refused every volume on a cluster that
+// works, which is what a fresh three-node Ubuntu 24.04 install actually did.
+func TestPreflightAcceptsAnInstalledButUnloadedNFSv4Module(t *testing.T) {
+	root := t.TempDir()
+	installHostFixtures(t, root)
+	if err := os.WriteFile(filepath.Join(root, "proc", "filesystems"), []byte("nodev\ttmpfs\nnodev\tcgroup2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Preflight(root); err == nil {
+		t.Fatal("a node with neither a registered nfs4 nor an installed module was accepted")
+	}
+
+	kernel := "6.8.0-138-generic"
+	if err := os.MkdirAll(filepath.Join(root, "proc/sys/kernel"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "proc/sys/kernel/osrelease"), []byte(kernel+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Preflight(root); err == nil {
+		t.Fatal("a node with no nfsv4 module for its running kernel was accepted")
+	}
+
+	moduleDir := filepath.Join(root, "usr/lib/modules", kernel, "kernel/fs/nfs")
+	if err := os.MkdirAll(moduleDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(moduleDir, "nfsv4.ko.zst"), []byte("module"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	result, err := Preflight(root)
+	if err != nil {
+		t.Fatalf("a node whose kernel ships nfsv4 was rejected: %v", err)
+	}
+	if !result.NFSv4 {
+		t.Fatal("NFSv4 support was not reported for a node with an installed module")
+	}
+}
+
+func TestRunPublishesAndThenClearsThePreflightReason(t *testing.T) {
+	root := t.TempDir()
+	// No mount.nfs anywhere: preflight fails with an actionable reason.
+	client := fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}})
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { time.Sleep(200 * time.Millisecond); cancel() }()
+	if err := RunForPath(ctx, client, record.NewFakeRecorder(8), "node-a", root, DefaultStoragePath, "127.0.0.1:0"); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := client.CoordinationV1().Leases(ReportNamespace).Get(context.Background(), "node-a", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(lease.Annotations[PreflightErrorAnnotation], "mount.nfs is missing") {
+		t.Fatalf("lease preflight reason = %q; want the actionable cause", lease.Annotations[PreflightErrorAnnotation])
+	}
+	if lease.Annotations[FreeBytesAnnotation] != "0" {
+		t.Fatalf("free bytes = %q; a failed preflight must still fail the floor closed", lease.Annotations[FreeBytesAnnotation])
+	}
+
+	// Once the node is repaired the stale reason must not linger, or every later
+	// placement would keep blaming a condition that no longer exists.
+	installHostFixtures(t, root)
+	ctx, cancel = context.WithCancel(context.Background())
+	go func() { time.Sleep(200 * time.Millisecond); cancel() }()
+	if err := RunForPath(ctx, client, record.NewFakeRecorder(8), "node-a", root, DefaultStoragePath, "127.0.0.1:0"); err != nil {
+		t.Fatal(err)
+	}
+	lease, err = client.CoordinationV1().Leases(ReportNamespace).Get(context.Background(), "node-a", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reason, found := lease.Annotations[PreflightErrorAnnotation]; found && reason != "" {
+		t.Fatalf("recovered node still reports %q", reason)
+	}
+	if lease.Annotations[FreeBytesAnnotation] == "0" || lease.Annotations[FreeBytesAnnotation] == "" {
+		t.Fatalf("recovered node reports free bytes %q", lease.Annotations[FreeBytesAnnotation])
+	}
+}
+
 func installHostFixtures(t *testing.T, root string) {
 	t.Helper()
 	for _, directory := range []string{"sbin", "proc", "var/lib/local-rwx"} {

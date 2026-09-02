@@ -18,6 +18,7 @@ const (
 	FreeBytesAnnotation           = "local-rwx.p10node.io/free-bytes"
 	FreeBytesObservedAtAnnotation = "local-rwx.p10node.io/free-bytes-observed-at"
 	FreeBytesPathAnnotation       = "local-rwx.p10node.io/free-bytes-path"
+	PreflightErrorAnnotation      = "local-rwx.p10node.io/preflight-error"
 	DefaultMinFreeBytes           = uint64(1 << 30)
 	DefaultStoragePath            = "/var/lib/local-rwx"
 	FreeBytesMaxAge               = 2 * time.Minute
@@ -93,7 +94,7 @@ func Select(nodes []corev1.Node, reports map[string]map[string]string, pvc *core
 			if minimumFreeBytes > 0 {
 				free, err := reportedFreeBytes(candidate.Name, reports[candidate.Name], storagePath, now)
 				if err != nil {
-					return corev1.Node{}, fmt.Errorf("requested node %q has invalid free-space telemetry: %w; repair the local-rwx agent before retrying", explicit, err)
+					return corev1.Node{}, fmt.Errorf("requested node %q cannot be used: %w", explicit, err)
 				}
 				return corev1.Node{}, fmt.Errorf("requested node %q reports %d free bytes, below StorageClass minFreeBytes %d; free disk space or lower the floor", explicit, free, minimumFreeBytes)
 			}
@@ -121,7 +122,7 @@ func Select(nodes []corev1.Node, reports map[string]map[string]string, pvc *core
 	if len(eligible) == 0 {
 		if minimumFreeBytes > 0 {
 			if firstTelemetryError != nil {
-				return corev1.Node{}, fmt.Errorf("no eligible storage node has valid free-space telemetry: %w; repair the local-rwx agent", firstTelemetryError)
+				return corev1.Node{}, fmt.Errorf("no storage node is usable: %w", firstTelemetryError)
 			}
 			return corev1.Node{}, fmt.Errorf("no eligible storage node reports at least %d free bytes; free disk space, lower StorageClass parameter minFreeBytes, or repair the local-rwx agent", minimumFreeBytes)
 		}
@@ -146,23 +147,30 @@ func Select(nodes []corev1.Node, reports map[string]map[string]string, pvc *core
 }
 
 func reportedFreeBytes(nodeName string, report map[string]string, storagePath string, now time.Time) (uint64, error) {
+	// A node whose agent reported a failed preflight publishes zero bytes so the
+	// floor refuses it. Report why: otherwise a missing NFS client surfaces as
+	// "no node has enough disk space" on nodes with an almost empty disk, and the
+	// operator spends the outage looking at the wrong thing.
+	if reason := report[PreflightErrorAnnotation]; reason != "" {
+		return 0, fmt.Errorf("node %s failed its local-rwx node preflight: %s", nodeName, reason)
+	}
 	free, err := strconv.ParseUint(report[FreeBytesAnnotation], 10, 64)
 	if err != nil {
-		return 0, fmt.Errorf("node %s has no valid %s report", nodeName, FreeBytesAnnotation)
+		return 0, fmt.Errorf("node %s has no valid %s report; repair the local-rwx agent", nodeName, FreeBytesAnnotation)
 	}
 	reportedPath := filepath.Clean(report[FreeBytesPathAnnotation])
 	if reportedPath != filepath.Clean(storagePath) {
-		return 0, fmt.Errorf("node %s reports path %q, not StorageClass path %q", nodeName, report[FreeBytesPathAnnotation], storagePath)
+		return 0, fmt.Errorf("node %s measures path %q, not StorageClass path %q; point the StorageClass and the agent at the same absolute path", nodeName, report[FreeBytesPathAnnotation], storagePath)
 	}
 	observedAt, err := time.Parse(time.RFC3339Nano, report[FreeBytesObservedAtAnnotation])
 	if err != nil {
-		return 0, fmt.Errorf("node %s has no valid %s timestamp", nodeName, FreeBytesObservedAtAnnotation)
+		return 0, fmt.Errorf("node %s has no valid %s timestamp; repair the local-rwx agent", nodeName, FreeBytesObservedAtAnnotation)
 	}
 	if observedAt.After(now) {
 		return 0, fmt.Errorf("node %s free-space report is from the future (%s)", nodeName, observedAt.UTC().Format(time.RFC3339Nano))
 	}
 	if now.Sub(observedAt) > FreeBytesMaxAge {
-		return 0, fmt.Errorf("node %s free-space report is stale (%s old)", nodeName, now.Sub(observedAt).Round(time.Second))
+		return 0, fmt.Errorf("node %s free-space report is stale (%s old); repair the local-rwx agent", nodeName, now.Sub(observedAt).Round(time.Second))
 	}
 	return free, nil
 }

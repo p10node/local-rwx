@@ -156,6 +156,43 @@ func TestSelectReportsExplicitNodeBelowFreeSpaceFloor(t *testing.T) {
 	}
 }
 
+func TestSelectNamesTheRealPreflightCauseInsteadOfBlamingDiskSpace(t *testing.T) {
+	// The agent zeroes free bytes when preflight fails, which is how the floor
+	// refuses the node. Reporting only that reads as "no node has enough disk
+	// space" on a node with an almost empty disk.
+	node := readyNode("worker", nil)
+	reports := map[string]map[string]string{"worker": freeSpaceAnnotations(0, time.Now(), "/var/lib/local-rwx")}
+	reports["worker"][PreflightErrorAnnotation] = "mount.nfs is missing; install nfs-common (Debian/Ubuntu) or nfs-utils (RHEL/Fedora) on this node"
+
+	_, err := Select([]corev1.Node{node}, reports, &corev1.PersistentVolumeClaim{}, nil, nil)
+	if err == nil {
+		t.Fatal("a node that failed preflight was accepted")
+	}
+	if !strings.Contains(err.Error(), "failed its local-rwx node preflight") || !strings.Contains(err.Error(), "mount.nfs is missing") {
+		t.Fatalf("error = %v; want the preflight reason, not a disk-space message", err)
+	}
+	if strings.Contains(err.Error(), "free disk space") {
+		t.Fatalf("error = %v; blames disk space for a preflight failure", err)
+	}
+
+	// The same node, once its agent recovers, is placed normally.
+	delete(reports["worker"], PreflightErrorAnnotation)
+	reports["worker"] = freeSpaceAnnotations(10<<30, time.Now(), "/var/lib/local-rwx")
+	if got, err := Select([]corev1.Node{node}, reports, &corev1.PersistentVolumeClaim{}, nil, nil); err != nil || got.Name != "worker" {
+		t.Fatalf("Select() = %q, %v; want the recovered node", got.Name, err)
+	}
+}
+
+func TestSelectReportsAnExplicitNodesPreflightCause(t *testing.T) {
+	node := readyNode("pinned", nil)
+	reports := map[string]map[string]string{"pinned": freeSpaceAnnotations(0, time.Now(), "/var/lib/local-rwx")}
+	reports["pinned"][PreflightErrorAnnotation] = "this node has no NFSv4 client"
+	_, err := Select([]corev1.Node{node}, reports, &corev1.PersistentVolumeClaim{}, map[string]string{"nodeName": "pinned"}, nil)
+	if err == nil || !strings.Contains(err.Error(), "no NFSv4 client") {
+		t.Fatalf("error = %v; want the pinned node's preflight reason", err)
+	}
+}
+
 func readyNode(name string, labels map[string]string) corev1.Node {
 	return corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels, Annotations: freeSpaceAnnotations(10737418240, time.Now(), "/var/lib/local-rwx")}, Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}}}
 }
