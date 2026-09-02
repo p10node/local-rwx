@@ -29,7 +29,8 @@
 
 ## Known issues
 - The server entrypoint suppresses Debian Ganesha 4.3 optional D-Bus, Kerberos, and rpcbind
-  integrations; Gate D verifies quiet NFSv4-only startup and no listener on port 111.
+  integrations; the lifecycle e2e suite verifies quiet NFSv4-only startup and no listener on
+  port 111.
 - Dropping all runtime-default Linux capabilities breaks Ganesha VFS `set_threadgroups`;
   the server adds the two required capabilities but currently retains runtime defaults.
 - kind performance numbers are development observations only and must not be published as
