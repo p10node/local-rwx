@@ -1,4 +1,4 @@
-.PHONY: generate test unit build verify e2e packaging-acceptance gate-e
+.PHONY: generate test unit build verify e2e packaging-acceptance gate-e bench bench-smoke
 
 generate:
 	go run ./deploy/generate -output deploy/manifest/local-rwx.yaml
@@ -32,3 +32,11 @@ packaging-acceptance:
 # committed. The tag release workflow runs this before anything is built.
 gate-e:
 	./hack/gate-e-guard.sh
+
+# Gate E evidence. Publishes only when the cluster hardware can support the
+# claim the numbers would make; see test/bench/README.md.
+bench:
+	./test/bench/run.sh
+
+bench-smoke:
+	./test/bench/run.sh --smoke
