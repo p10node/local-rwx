@@ -17,15 +17,22 @@
   - `go version` → `go1.27.1 darwin/arm64`
 - [x] Gate A — W0 merged; 5/5 required checks passed after merge; final W5 APPROVED
 - [x] Gate B — W1 controller MVP merged; merged-main static, multi-arch, and kind e2e passed; final W5 APPROVED
-- [x] Gate C — re-run on the current candidate after the descope and the four W5 fixes; all four
-  packaging scenarios passed, including the pinned v0.1.0 to v0.3.0 upgrade
+- [x] Gate C — re-run 2026-09-03 on the post-rescan candidate; all four packaging scenarios
+  passed, including the pinned v0.1.0 to v0.3.0 upgrade
 - [ ] Gate D — descoped 2026-09-02: dedicated mode left the supported v0.3.0 surface, so the
   isolation suite is opt-in and non-gating; the remaining non-isolation checks move into Gate C
-- [ ] Gate E — W4 blocked on real hardware (owner-only)
+- [x] Gate E — answered 2026-09-03: no benchmark is published, because the hardware offered is
+  three VMs on one physical host. Gate E gates the claim, not the release; `make gate-e` passes
+  on the committed `NO_PUBLISHED_BENCHMARK` declaration
 
 ## Open questions for the human
-- Confirm final name `local-rwx` (recommended) versus `local-pwx`.
-- Is a real Kubernetes cluster with at least three physical nodes available for Gate E? kind is valid only for correctness/smoke tests, not published cross-node benchmark numbers.
+- Confirm final name `local-rwx` (recommended) versus `local-pwx`. Still open, and still the
+  one thing that must be settled before anything is published: it fixes the Go module path,
+  image names, both StorageClass names, and the `local-rwx.p10node.io` API group.
+- ~~Is a real Kubernetes cluster with at least three physical nodes available for Gate E?~~
+  Answered 2026-09-03: the hosts offered are three virtual machines on **one** physical host,
+  so no benchmark is published and `docs/benchmarks.md` records that reason. Ask again only if
+  three distinct machines appear; the release no longer waits on it.
 
 ## Known issues
 - The server entrypoint suppresses Debian Ganesha 4.3 optional D-Bus, Kerberos, and rpcbind
@@ -470,3 +477,195 @@ git diff --check                  clean
 | C    | STALE — source changed; re-run required on this candidate                                   |
 | D    | descoped — dedicated mode left the supported surface; refusal asserted by e2e                |
 | E    | BLOCKED — hardware offered by the owner is not reachable yet (sshd is not listening on it)  |
+
+**Superseded by the sections below.** Re-running the lifecycle e2e on this candidate found
+two further defects, and the owner answered the Gate E hardware question.
+
+### Lifecycle e2e re-run found a controller crash loop — 2026-09-03
+
+```sh
+LOCAL_RWX_E2E_CLUSTER=local-rwx-e2e-rescan \
+  LOCAL_RWX_E2E_RESULTS=.tmp/e2e-rescan ./test/e2e/run.sh
+```
+
+Raw log: `.tmp/e2e-rescan/run.log`. Twelve checks passed, then the `--recover` step failed:
+
+```text
+PASS: ordinary provisioning refuses to replace a missing immutable endpoint
+deployment.apps/local-rwx-controller patched
+Waiting for deployment "local-rwx-controller" rollout to finish: 0 of 1 updated replicas are available...
+error: timed out waiting for the condition
+```
+
+The controller was in `CrashLoopBackOff` with four restarts. Its logs are conclusive:
+
+```text
+successfully acquired lease local-rwx-server/local-rwx-controller.p10node.io
+recovered immutable NFS endpoints from PV annotations
+error   run controller-runtime manager
+        reconcile NFS server images for release upgrade: preflight NFS server Deployment
+        local-rwx-...-worker before image reconciliation: NFS server Deployment ... has no
+        available replica; restore the server before provisioning
+```
+
+Two independent defects, neither introduced by the rescan, and the second is what turned the
+first into a wedge.
+
+1. **`--recover` restarted a healthy NFS server.** `ensure()` built one annotation map holding
+   the endpoint's immutable identity *and* the mutable `provisioning-since` lease, then handed
+   it to the Service, the Deployment, and the Deployment's **pod template**. Any reconciliation
+   of an existing endpoint therefore changed the pod template and triggered a Recreate rollout —
+   an outage for every consumer on that node, during the one operation whose purpose is to
+   restore service, and in direct contradiction of the shipped guarantee that an image upgrade
+   is "a pause, not an outage". `GarbageCollectShared` only ever reads that lease from the
+   Service, so the Deployment now carries identity only.
+2. **One unavailable endpoint exited the controller process.** Image reconciliation runs at
+   leader start and treated "no available replica" as fleet-wide drift, so `manager.Start`
+   returned and `os.Exit(1)` ran. Combined with defect 1 the loop fed itself: each restart
+   recovered, restarted the server, saw zero available replicas, and died. On its own the same
+   code means a single dead node stops provisioning, garbage collection and recovery for the
+   whole cluster until that node returns. Unavailability is now typed as a liveness condition:
+   the endpoint keeps its image, is named in a log line, and is reconciled at the next
+   leadership acquisition. Configuration drift still fails the fleet before any mutation.
+
+Regression locks: `TestRecoverRestoresTheServiceWithoutRestartingAHealthyServer`,
+`TestReconcileServerImagesSkipsAnUnavailableEndpointInsteadOfStoppingTheController`, and
+`TestReconcileServerImagesStillFailsClosedOnDriftBesideAnUnavailableEndpoint`, which proves the
+skip did not widen into masking drift.
+
+This is the second time in one session that a recorded green result did not survive being
+re-run. Both the `golangci-lint` claim and this e2e check had been recorded as passing.
+
+### Gate E answered — 2026-09-03 — no benchmark published
+
+The owner provided three hosts and confirmed they are **three virtual machines on one physical
+host**. That fails both facts `PLAN.md` §3's argument rests on: the cross-node rows would never
+leave that host, and the three "one local fsync" write paths would contend on one device.
+`test/bench/run.sh` step 0 would disqualify it, and describing it honestly would trip the
+guard's own `single host` rejection. No number is published.
+
+The hosts were not reachable in any case — they answer ICMP but refuse TCP 22, so no cluster
+was built on them and nothing was measured there. That does not change the disposition: even
+reachable, a single-host VM set cannot produce publishable cross-node latency.
+
+#### Gate E became a claim gate
+
+The candidate had made itself unreleasable. `PLAN.md` §9 and §14 both put real-hardware
+benchmarks after v0.3, while `.github/workflows/release.yaml` ran `hack/gate-e-guard.sh` first
+and that guard refused any tag without `docs/benchmarks.md`. Those two rules cannot both hold,
+and `FINISH.md` §7 had already written down the right one — "or the report states plainly that
+no hardware was available and no numbers were produced". The guard was the piece that had not
+caught up.
+
+`docs/benchmarks.md` is now mandatory either way and declares which state the release is in:
+
+```text
+GATE_E_STATUS: NO_PUBLISHED_BENCHMARK
+GATE_E_REASON: the hardware offered for measurement is three virtual machines on one physical
+host, so the cross-node rows would never leave that host and all three "local disk" write paths
+would contend on one device ...
+```
+
+With that declaration the guard refuses unless the reason is present, no evidence field and no
+`docs/benchmarks.csv` accompany it, and no performance figure appears in `docs/benchmarks.md`,
+`README.md`, or `docs/comparison.md` — a reported percentile, a latency with a sub-second unit,
+a throughput rate, or an "N times faster" ratio. Durations in seconds are ignored so a
+`--timeout=120s` in the quickstart is not a claim. The four-field owner-evidence path is
+unchanged, and a qualifying `make bench` run overwrites the declaration with it.
+
+Nine subtests lock the refusals, and `TestGateEGuardAcceptsTheCommittedRepositoryState` runs the
+guard against the real tree in `go test ./...`, so a performance claim added to the README later
+fails CI rather than waiting for a tag.
+
+```text
+$ make gate-e
+GATE_E_NO_CLAIM_PASS the hardware offered for measurement is three virtual machines on one
+physical host, ...
+```
+
+### Lifecycle e2e re-run after the fixes — 2026-09-03 — PASS
+
+```sh
+LOCAL_RWX_E2E_CLUSTER=local-rwx-e2e-rescan2 \
+  LOCAL_RWX_E2E_RESULTS=.tmp/e2e-rescan2 ./test/e2e/run.sh
+```
+
+Raw log: `.tmp/e2e-rescan2/run.log`. Exit `0`, `ALL_E2E_CHECKS_PASS`, 17 checks on a fresh
+three-node kind cluster with Calico v3.31.6, deleted afterwards. The check that failed before
+now passes on a live cluster:
+
+```text
+PASS: ordinary provisioning refuses to replace a missing immutable endpoint
+PASS: --recover recreates the deleted Service at the PV-recorded ClusterIP and restores mounts
+```
+
+The other sixteen are unchanged behaviour: one-manifest install with the agent's free-space
+Lease and a clean Node object, shared RWX across workers through the Service ClusterIP,
+hostpath WFFC with per-PV node affinity, the dedicated-mode refusal, the database advisory
+warning, Ganesha capability bounds, server restart with no `ESTALE` and no consumer restart,
+idempotent controller restart, archive-on-delete both ways, Service finalizer protection,
+quiet NFSv4-only startup with no port 111, shared-server GC in both directions, and the
+documented retain-and-rebind migration.
+
+The experimental dedicated isolation suite (`LOCAL_RWX_E2E_DEDICATED=1`) was deliberately not
+run: it is descoped, non-gating, and its result does not bear on this candidate.
+
+### Gate C re-run after the fixes — 2026-09-03 — PASS
+
+```sh
+for scenario in manifest helm kustomize upgrade; do
+  LOCAL_RWX_ACCEPTANCE_CLUSTER="local-rwx-gate-c-rescan-$scenario" \
+    ./test/packaging/acceptance.sh "$scenario"
+done
+```
+
+Raw log: `.tmp/gate-c-rescan.log`. Four fresh three-node kind clusters, each deleted afterwards;
+`kind get clusters` then returned `No kind clusters found.`
+
+```text
+INSTALL_OBJECTS_PASS hostpath=WaitForFirstConsumer agent=Ready proc=/proc telemetry=lease(bytes,path,time) agent_node_patch=no dedicated_rbac=create
+ACCEPTANCE_PASS scenario=manifest
+ACCEPTANCE_PASS scenario=helm
+ACCEPTANCE_PASS scenario=kustomize
+UPGRADE_PASS from=0.1.0 to=0.3.0 fsid=8263 consumer_uid=460062e1-ed80-4c59-a2a6-9cb0fa3aa77d restarts=0
+ACCEPTANCE_PASS scenario=upgrade
+GATE_C_PASS 2026-09-02T22:19:37Z
+```
+
+The upgrade scenario matters most here because it drives `ReconcileServerImages` against a
+Deployment built by the pinned v0.1.0 commit — the exact code path this session changed. It
+retained the shared export FSID, the consumer pod UID and a restart count of zero across the
+transition, with no `ESTALE`.
+
+### Static verification on the final candidate — 2026-09-03
+
+```text
+gofmt -l $(git ls-files '*.go')    clean
+go vet ./...                       PASS
+go test ./... -count=1             PASS (8 packages)
+golangci-lint run ./...            PASS (0 issues, go1.26.4 toolchain as CI pins)
+make generate (twice)              deterministic
+make build                         PASS
+helm lint charts/local-rwx         PASS
+make gate-e                        GATE_E_NO_CLAIM_PASS
+bash -n / sh -n on every script    PASS
+git diff --check                   clean
+GENERATION_FINGERPRINT=e5b576226c00574526bc47681abf850d358556a30ef629e80d4a8d492917c413
+```
+
+### Release state — 2026-09-03
+
+| Gate | State                                                                                    |
+|------|--------------------------------------------------------------------------------------------|
+| A    | PASS (W0, historical)                                                                    |
+| B    | PASS (W1, historical)                                                                    |
+| C    | PASS — re-run on this candidate, four scenarios incl. the v0.1.0 to v0.3.0 upgrade        |
+| D    | descoped — dedicated mode left the supported surface; refusal asserted by e2e             |
+| E    | PASS as a claim gate — no benchmark published, reason committed, no perf figure anywhere  |
+
+No technical gate blocks a v0.3.0 tag any more. What remains is a decision, not a test: the
+project name is still recorded as a provisional lead decision, and it fixes the Go module path,
+both image names, both StorageClass names, and the `local-rwx.p10node.io` API group. Confirm it
+before anything is published; renaming after a release strands users.
+
+No commit beyond the local branch, and no tag, image, chart, or release has been published.

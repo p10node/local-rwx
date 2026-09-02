@@ -200,12 +200,14 @@ warning stated plainly with the reason (WiredTiger unsupported on remote filesys
 Postgres/SQLite fsync and locking hazards over NFS).
 ```
 
-## W4 — Benchmark harness (blocks v0.3.0)
+## W4 — Benchmark harness (does not block v0.3.0)
 
 ```text
 GOAL: produce Gate E evidence — replace PLAN.md §3's hypothesis table with measured numbers,
-or correct §3 where reality disagrees. Gate E is the ONLY remaining blocker on v0.3.0;
-everything else on the candidate is green. Depends on W1 + W3, both merged.
+or correct §3 where reality disagrees. Gate E gates the CLAIM, not the release: with
+docs/benchmarks.md declaring GATE_E_STATUS: NO_PUBLISHED_BENCHMARK and a reason, v0.3.0 can
+ship carrying no performance figure at all. Run this worker only when qualifying hardware
+exists. Depends on W1 + W3, both merged.
 
 STEP 0 — QUALIFY THE HARDWARE BEFORE MEASURING ANYTHING. Report and STOP if it fails.
 
@@ -265,8 +267,10 @@ RULES SPECIFIC TO THIS WORKER:
 - kind is for smoke-testing the harness only. A kind result must never be written into
   docs/benchmarks.md, cited anywhere, or described as a benchmark.
 - If the hardware does not qualify, or you cannot get it, publish NOTHING: leave PLAN.md §3
-  marked as prediction and report the absence plainly. Do not soften it into "approximate"
-  or "indicative" numbers. Stopping with no numbers is a correct outcome here.
+  marked as prediction, leave docs/benchmarks.md declaring NO_PUBLISHED_BENCHMARK with the
+  reason updated to name what was actually offered, and report the absence plainly. Do not
+  soften it into "approximate" or "indicative" numbers. Stopping with no numbers is a correct
+  outcome here, and it does not block the release.
 - If the numbers contradict PLAN.md §3's predictions, update §3, add a §14 changelog line,
   and say plainly that the prediction was wrong. The credibility of this project rests on
   that table being trustworthy.

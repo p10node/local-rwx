@@ -116,10 +116,14 @@ here as a release blocker, never as a known issue.
 three separate volumes. The database-label warning fires as an Event and **does not block**
 provisioning.
 
-**GATE E (after W4).** `docs/benchmarks.md` has real measured numbers with a committed
-reproduction script, including the Longhorn-1-replica row and the warm-cache row where we
-are *not* faster. Update `PLAN.md` §3 to match reality and state plainly wherever the
-prediction was wrong. If no real cluster is available, publish nothing and say why.
+**GATE E (after W4).** Gate E gates the *claim*, not the release. Either
+`docs/benchmarks.md` has real measured numbers with a committed reproduction script,
+including the Longhorn-1-replica row and the warm-cache row where we are *not* faster — in
+which case update `PLAN.md` §3 to match reality and state plainly wherever the prediction
+was wrong — or it declares `GATE_E_STATUS: NO_PUBLISHED_BENCHMARK` with a reason, and then
+no performance figure may appear in `README.md` or `docs/comparison.md`. `make gate-e`
+checks whichever state the file is in. If no real cluster is available, publish nothing and
+say why; that is a valid release, not a blocked one.
 
 ## 6. Reviewing
 

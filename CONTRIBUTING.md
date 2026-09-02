@@ -26,6 +26,20 @@ Do not hand-edit `deploy/manifest/local-rwx.yaml`; change `deploy/generate/main.
 
 `charts/local-rwx/Chart.yaml` is the release-version source. Keep `version` and `appVersion` equal. The generator derives image tags from `appVersion`, Helm uses it when image tags are empty, and the release workflow rejects a Git tag that does not match it.
 
+## Sign-off (DCO)
+
+This project uses the [Developer Certificate of Origin](https://developercertificate.org/),
+not a CLA. Every commit needs a `Signed-off-by` line matching the author, which `git commit -s`
+adds:
+
+```sh
+git commit -s -m "fix(provisioner): ..."
+```
+
+Amend an unsigned commit with `git commit -s --amend`, or a series with
+`git rebase --signoff <base>`. Signing off certifies you wrote the change or have the right to
+submit it under Apache-2.0; it is not a copyright assignment.
+
 ## Changes and review
 
 Keep commits small and use Conventional Commit subjects. Explain user-visible failure modes and ensure errors produce actionable PVC Events. New RBAC verbs, capabilities, host mounts, or outward-facing release actions require explicit review. Do not push images, charts, tags, or releases from a contribution workflow.

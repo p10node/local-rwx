@@ -34,8 +34,9 @@ Evidence for every claim below is in `PROGRESS.md`. Trust it, but re-run before 
   the shared export FSID, the consumer pod UID and a restart count of zero.
 - **Lifecycle e2e passed** on the current candidate: `ALL_E2E_CHECKS_PASS`, 17 checks.
 - **Gate D was descoped, not passed.** See §3.
-- **Gate E is open and owner-blocked.** See §4. It is the only thing between this candidate and
-  a release.
+- **Gate E is answered.** See §4. The offered hardware is three virtual machines on one
+  physical host, so no number is published and `docs/benchmarks.md` says so; the guard checks
+  that declaration instead of blocking the release.
 
 An independent W5 review of an earlier candidate returned `BLOCKED` and found four further
 release blockers. All four are fixed, each with a regression lock; `PROGRESS.md` records them
@@ -77,21 +78,28 @@ example) or an explicitly CNI-specific pre-DNAT backend with its own conformance
 are post-v0.3 work. **Do not re-enable it by default, and do not describe it as an isolation
 or multi-tenancy boundary anywhere.**
 
-## 4. Gate E — the only remaining blocker
+## 4. Gate E — a claim gate, not a release gate
 
-Gate E needs benchmark numbers measured on at least three physical nodes. kind puts every
-"node" in one Docker VM, so its cross-node latency is fiction, and no CI runner can produce
-these numbers either.
+Gate E enforces one rule: a claim may never exceed its evidence. `PLAN.md` §9 puts
+real-hardware benchmarks after v0.3, so a release that publishes no performance number needs
+no benchmark. `hack/gate-e-guard.sh` runs first in the tag release workflow, before any build
+or push, and accepts exactly two states of `docs/benchmarks.md`:
 
-`hack/gate-e-guard.sh` runs first in the tag release workflow, before any build or push, and
-refuses unless `docs/benchmarks.md` carries evidence a reader can re-derive: hardware naming at
-least three physical nodes, a committed non-empty results file, a committed executable
-reproduction script, and a matching sha256. `docs/runbook.md` documents the exact format under
-"Gate E evidence for a tagged release". Check it locally with `make gate-e`.
+- `GATE_E_STATUS: NO_PUBLISHED_BENCHMARK` with a `GATE_E_REASON`, no evidence fields, no
+  committed `docs/benchmarks.csv`, and no performance figure in `README.md` or
+  `docs/comparison.md`. **This is the current state.**
+- Four checkable evidence lines: hardware naming at least three physical nodes, a committed
+  non-empty results file, a committed executable reproduction script, and a matching sha256.
 
-**If no hardware appears, publish nothing.** Leave `PLAN.md` §3 marked as prediction, and say
-so plainly in the final report. Do not soften it into "approximate numbers", and do not cite a
-kind measurement as a benchmark.
+`docs/runbook.md` documents both under "Gate E evidence for a tagged release". Check locally
+with `make gate-e`. `make bench` produces the second state itself and refuses to publish
+unless the cluster qualifies.
+
+The owner offered three hosts and confirmed they are virtual machines on **one** physical
+host. That fails both facts §3's argument rests on — the cross-node rows would never leave
+the box, and the three "one local fsync" write paths would contend on one device — so nothing
+is published. Leave `PLAN.md` §3 marked as prediction. Do not soften it into "approximate
+numbers", and do not cite a kind or single-host measurement as a benchmark.
 
 ## 5. Two open questions for the human — ask once, up front, together
 
@@ -99,8 +107,9 @@ kind measurement as a benchmark.
    a timeout; the mockup says `@p10node/local-pwx`. It sets the module path, image names,
    StorageClass names and the `local-rwx.p10node.io` API group. Confirm before anything is
    published — renaming after a release strands users.
-2. **Is a real ≥3-node physical cluster available for Gate E?** Ask now; do not block on the
-   answer, just stop at Gate E if it never comes.
+2. **Is a real ≥3-node physical cluster available for Gate E?** Answered: no — the hosts
+   offered are three VMs on one physical host. Ask again only if that changes; the release
+   does not wait on it.
 
 ## 6. Rules
 
@@ -130,12 +139,12 @@ v0.3.0 is ready when, and only when:
 - Gate C passes on a fresh cluster, upgrade scenario included;
 - `PLAN.md` §10 risks are answered item by item against shipped behaviour;
 - and either real benchmark numbers are published with a committed reproduction script and
-  `make gate-e` passes, or the report states plainly that no hardware was available and no
-  numbers were produced.
+  `make gate-e` passes, or `docs/benchmarks.md` declares `NO_PUBLISHED_BENCHMARK` with a
+  reason and `make gate-e` passes on that declaration instead.
 
-Everything on that list except the benchmark is already true of the current candidate. If you
-are reading this and hardware has not appeared, the correct outcome is to change nothing and
-say so.
+If you are reading this and qualifying hardware has not appeared, the correct outcome is to
+leave the declaration in place and say so — not to soften §3 and not to quote a single-host
+measurement.
 
 Report at each gate: what landed, the command that proves it, what is next. When you need a
 decision, ask one clear question with your recommendation attached.
