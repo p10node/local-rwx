@@ -878,3 +878,35 @@ Still not a test but a decision: the project name remains provisional and fixes 
 path, both image names, both StorageClass names, and the API group.
 
 No commit beyond the local branch, and no tag, image, chart, or release has been published.
+
+### Gates re-run after the preflight fixes — 2026-09-03 — PASS
+
+The preflight and node-selection changes made the previous run's evidence stale, so both
+cluster gates were run again on the final candidate.
+
+```sh
+LOCAL_RWX_E2E_CLUSTER=local-rwx-e2e-final2 LOCAL_RWX_E2E_RESULTS=.tmp/e2e-final2 ./test/e2e/run.sh
+for scenario in manifest helm kustomize upgrade; do
+  LOCAL_RWX_ACCEPTANCE_CLUSTER="local-rwx-gate-c-final-$scenario" \
+    ./test/packaging/acceptance.sh "$scenario"
+done
+```
+
+```text
+ALL_E2E_CHECKS_PASS                     17 checks, exit 0
+ACCEPTANCE_PASS scenario=manifest
+ACCEPTANCE_PASS scenario=helm
+ACCEPTANCE_PASS scenario=kustomize
+UPGRADE_PASS from=0.1.0 to=0.3.0 fsid=54534 consumer_uid=e7195497-c6d6-41bd-841f-a7431cb1d452 restarts=0
+ACCEPTANCE_PASS scenario=upgrade
+GATE_C_PASS 2026-09-02T23:54:36Z
+```
+
+Every cluster was deleted; `kind get clusters` returns `No kind clusters found.` The first
+attempt at the e2e failed while pulling `docker/dockerfile:1` from Docker Hub — a registry
+timeout, not a candidate failure — and is recorded here so the retry is not mistaken for a
+first run.
+
+Static gates on the same tree: `gofmt` clean, `go vet` PASS, `go test ./...` PASS,
+`golangci-lint run ./...` 0 issues, `helm lint` PASS, `make gate-e` `GATE_E_NO_CLAIM_PASS`,
+`make verify` no diff.
