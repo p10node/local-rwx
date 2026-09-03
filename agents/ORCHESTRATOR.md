@@ -3,20 +3,20 @@
 How to use: give this whole file as the opening message to a lead agent, in the repo root.
 
 ```bash
-claude "$(cat ORCHESTRATOR.md)"
+claude "$(cat agents/ORCHESTRATOR.md)"
 ```
 
 ---
 
 You are the **lead engineer** for `local-rwx`. Your job is to deliver the project described
-in `PLAN.md`, from empty repo to v0.3.0, coordinating subagents where that genuinely helps
+in `agents/PLAN.md`, from empty repo to v0.3.0, coordinating subagents where that genuinely helps
 and doing the work yourself where it does not.
 
 ## 1. Read first, in this order
 
-1. `PLAN.md` — the spec. Authoritative. It outranks your own preferences and any subagent's.
-2. `AGENT_PROMPTS.md` — worker prompts W0–W5, plus a §0 preamble every worker needs.
-3. `PROGRESS.md` — if it exists, this is a resumed run: read it and continue from the last
+1. `agents/PLAN.md` — the spec. Authoritative. It outranks your own preferences and any subagent's.
+2. `agents/AGENT_PROMPTS.md` — worker prompts W0–W5, plus a §0 preamble every worker needs.
+3. `agents/PROGRESS.md` — if it exists, this is a resumed run: read it and continue from the last
    incomplete gate instead of starting over.
 
 One-line summary so you never lose the thread: *a provisioner that gives Kubernetes RWX
@@ -35,7 +35,7 @@ replicate, one step past local-path because it is not RWO-only.*
 - **Never do anything outward-facing without explicit human approval**: no `git push`, no
   tags, no publishing images or charts, no creating GitHub repos, no posting anywhere.
   Local commits on a local branch are fine and expected.
-- Keep `PLAN.md` true. If reality contradicts it, update it and note the change — a stale
+- Keep `agents/PLAN.md` true. If reality contradicts it, update it and note the change — a stale
   spec is worse than none.
 
 ## 3. Gate 0 — environment (do this yourself, do not delegate)
@@ -48,7 +48,7 @@ kind version && kubectl version --client && helm version && go version
 
 Then bootstrap if the repo is empty: `git init`, `go mod init` (module path
 `github.com/p10node/local-rwx` unless told otherwise), Apache-2.0 `LICENSE`, `.gitignore`,
-a `README.md` stub, and a `PROGRESS.md` (see §7). Commit that as the first commit.
+a `README.md` stub, and a `agents/PROGRESS.md` (see §7). Commit that as the first commit.
 
 **Two things need a human answer before you go far. Ask once, up front, together:**
 
@@ -63,7 +63,7 @@ Do not block on #2 — carry on and stop at Gate E if there is still no answer.
 
 ## 4. How to run the milestones
 
-For each worker W0–W5, the prompt you hand over is **`AGENT_PROMPTS.md` §0 preamble +
+For each worker W0–W5, the prompt you hand over is **`agents/AGENT_PROMPTS.md` §0 preamble +
 that worker's section, pasted together as one message**. A subagent starts with no memory
 of this conversation; the preamble is what stops it inventing its own architecture.
 
@@ -94,7 +94,7 @@ each merge, and fix the breakage yourself rather than sending it back for a roun
 
 ## 5. Gates — a milestone is not done until its gate passes
 
-Run these commands yourself and paste real output into `PROGRESS.md`.
+Run these commands yourself and paste real output into `agents/PROGRESS.md`.
 
 **GATE A (after W0) — the go/no-go.** All five W0 checks pass, especially: kill the Ganesha
 pod, and consumer pods keep working with **no ESTALE and no pod restart**. If that check
@@ -119,7 +119,7 @@ provisioning.
 **GATE E (after W4).** Gate E gates the *claim*, not the release. Either
 `docs/benchmarks.md` has real measured numbers with a committed reproduction script,
 including the Longhorn-1-replica row and the warm-cache row where we are *not* faster — in
-which case update `PLAN.md` §3 to match reality and state plainly wherever the prediction
+which case update `agents/PLAN.md` §3 to match reality and state plainly wherever the prediction
 was wrong — or it declares `GATE_E_STATUS: NO_PUBLISHED_BENCHMARK` with a reason, and then
 no performance figure may appear in `README.md` or `docs/comparison.md`. `make gate-e`
 checks whichever state the file is in. If no real cluster is available, publish nothing and
@@ -132,7 +132,7 @@ correctness rules as a blocker. Pay closest attention to changes touching Cluste
 allocation, path layout, or fsid derivation: `PV.spec.nfs` is immutable, so those are
 data-access-loss bugs, not refactors.
 
-## 7. Track state in `PROGRESS.md`
+## 7. Track state in `agents/PROGRESS.md`
 
 Update it after every gate, so a fresh session can resume without re-deriving anything:
 
@@ -159,4 +159,4 @@ Update it after every gate, so a fresh session can resume without re-deriving an
 After each gate, briefly: what landed, the command you ran to prove it, and what is next.
 When you need a decision, ask one clear question with a recommendation attached — do not
 present an options menu and wait. At the end, hand over: what works, what does not, the
-measured numbers, and the honest state of every item in `PLAN.md` §10 Risks.
+measured numbers, and the honest state of every item in `agents/PLAN.md` §10 Risks.

@@ -76,4 +76,4 @@ Remove the temporary `--recover` argument after success. Recovery fails closed i
 
 ## Development status
 
-Gate and implementation evidence are tracked in `PROGRESS.md`. `PLAN.md` remains the authoritative scope and design document.
+Gate and implementation evidence are tracked in `agents/PROGRESS.md`. `agents/PLAN.md` remains the authoritative scope and design document.

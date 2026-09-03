@@ -2,7 +2,7 @@
 # Gate E guard. Fails closed.
 #
 # The rule is that a claim may never exceed its evidence -- not that a release
-# must carry benchmarks. PLAN.md §9 puts real-hardware benchmarks after v0.3,
+# must carry benchmarks. agents/PLAN.md §9 puts real-hardware benchmarks after v0.3,
 # so a release that publishes no performance number needs no benchmark; a
 # release that publishes one needs numbers a reader can re-derive, and no CI
 # runner can produce those (kind shares one host, so its cross-node latency is
@@ -43,7 +43,7 @@ reproduce=$(field GATE_E_REPRODUCE)
 status=$(field GATE_E_STATUS)
 
 # Files a reader takes as a release claim. docs/benchmarks.md itself is excluded
-# because that is the file being classified, and PLAN.md is a design document
+# because that is the file being classified, and agents/PLAN.md is a design document
 # whose §3 table is labelled as predictions rather than results.
 claim_surface=(README.md docs/comparison.md)
 

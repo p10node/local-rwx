@@ -396,7 +396,7 @@ claim in the 2026-09-02 non-cluster verification was wrong when it was made.
 
 ### Full source rescan — 2026-09-03
 
-Every source file was read against `PLAN.md` without trusting this file. One recorded green
+Every source file was read against `agents/PLAN.md` without trusting this file. One recorded green
 gate was false, four code defects were found, and four documents disagreed with the code.
 
 #### A recorded green check was red
@@ -417,7 +417,7 @@ subtest's `*testing.T` and asserts its own edit landed. Lint is clean, verified 
    between equal-volume nodes by reading `local-rwx.p10node.io/free-bytes` from the **Node
    object**, which the agent stopped writing when telemetry moved to a namespaced Lease. In
    production both sides parsed empty and every tie fell through to alphabetical order, so
-   `PLAN.md` §5's "least-used node by volume count **and free space**" was silently half
+   `agents/PLAN.md` §5's "least-used node by volume count **and free space**" was silently half
    implemented — and an annotation written by anything else could still steer placement, which
    is exactly what `TestSelectIgnoresFreeSpaceAnnotationsOnTheNodeObject` says must not happen.
    The tie-break reads the lease report now.
@@ -446,7 +446,7 @@ subtest's `*testing.T` and asserts its own edit landed. Lint is clean, verified 
 
 #### Plan and documentation corrected
 
-- `PLAN.md` §1 advertised **ROX**. Dynamic provisioning always creates an empty directory, so a
+- `agents/PLAN.md` §1 advertised **ROX**. Dynamic provisioning always creates an empty directory, so a
   claim whose only access mode is read-only can never receive data: offering it would provision
   an unusable volume. §1 now says RWX/RWO, §3's `ro` lever is tied to adoption of existing data,
   and §14 records why.
@@ -543,7 +543,7 @@ re-run. Both the `golangci-lint` claim and this e2e check had been recorded as p
 ### Gate E answered — 2026-09-03 — no benchmark published
 
 The owner provided three hosts and confirmed they are **three virtual machines on one physical
-host**. That fails both facts `PLAN.md` §3's argument rests on: the cross-node rows would never
+host**. That fails both facts `agents/PLAN.md` §3's argument rests on: the cross-node rows would never
 leave that host, and the three "one local fsync" write paths would contend on one device.
 `test/bench/run.sh` step 0 would disqualify it, and describing it honestly would trip the
 guard's own `single host` rejection. No number is published.
@@ -554,10 +554,10 @@ reachable, a single-host VM set cannot produce publishable cross-node latency.
 
 #### Gate E became a claim gate
 
-The candidate had made itself unreleasable. `PLAN.md` §9 and §14 both put real-hardware
+The candidate had made itself unreleasable. `agents/PLAN.md` §9 and §14 both put real-hardware
 benchmarks after v0.3, while `.github/workflows/release.yaml` ran `hack/gate-e-guard.sh` first
 and that guard refused any tag without `docs/benchmarks.md`. Those two rules cannot both hold,
-and `FINISH.md` §7 had already written down the right one — "or the report states plainly that
+and `agents/FINISH.md` §7 had already written down the right one — "or the report states plainly that
 no hardware was available and no numbers were produced". The guard was the piece that had not
 caught up.
 
@@ -688,7 +688,7 @@ boots a stock node.
 #### The zero-config install could not provision anything
 
 The nodes started without an NFS client, which is the state a real Ubuntu node is in. The
-agent behaved exactly as `PLAN.md` §10 promises:
+agent behaved exactly as `agents/PLAN.md` §10 promises:
 
 ```text
 NODE       TYPE      REASON                 MSG
@@ -874,7 +874,7 @@ outside `.tmp/`.
 | D    | descoped — dedicated mode left the supported surface; refusal asserted by e2e               |
 | E    | PASS as a claim gate — no benchmark published, and the refusal is now measured, not argued  |
 
-The k3s row of `PLAN.md` §12's distribution matrix has recorded evidence for the first time.
+The k3s row of `agents/PLAN.md` §12's distribution matrix has recorded evidence for the first time.
 Every other row stays open.
 
 The project name was confirmed as `local-rwx` on 2026-09-03, which was the last open
@@ -918,7 +918,7 @@ Static gates on the same tree: `gofmt` clean, `go vet` PASS, `go test ./...` PAS
 
 The owner confirmed `local-rwx`. That was the last item on this file's open-questions list, and
 it required no change: the name was already used by the module path, both images, both
-StorageClasses, and the API group. `PLAN.md` §10's naming risk is closed and §12's
+StorageClasses, and the API group. `agents/PLAN.md` §10's naming risk is closed and §12's
 compatibility boundary now covers it — renaming any of those after a release strands existing
 volumes, so it is a breaking change, not a rebrand.
 

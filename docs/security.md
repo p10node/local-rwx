@@ -32,7 +32,7 @@ containerd-specific masks.
 Dropping all runtime-default capabilities is not currently supported: the Debian
 Ganesha VFS path needs `set_threadgroups` during root-squashed I/O and fails when
 the complete default set is removed. This limitation was reproduced by the M0
-spike and is tracked explicitly in `PROGRESS.md`. Do not weaken the remaining
+spike and is tracked explicitly in `agents/PROGRESS.md`. Do not weaken the remaining
 boundary by setting the server container privileged or adding `CAP_SYS_ADMIN`.
 
 ## Network

@@ -9,4 +9,4 @@ coverage.out
 .tmp/
 tmp/
 .spike-results/
-host-to-test.md
+agents/host-to-test.md

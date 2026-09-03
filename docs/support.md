@@ -33,7 +33,7 @@ name. The same run exercised cross-node ReadWriteMany between two consumers both
 the data node, a server restart that kept the FSID, the mounts and the consumer pods with no
 `ESTALE`, `hostpath` `WaitForFirstConsumer` placing three StatefulSet volumes on three nodes
 with matching per-PV node affinity, and the free-space floor failing closed and recovering on
-its own. `PROGRESS.md` holds the commands and output.
+its own. `agents/PROGRESS.md` holds the commands and output.
 
 Every other row — RKE2, Talos, kubeadm, EKS on bare metal, IPVS, and Cilium with kube-proxy
 replacement — is still open. Cilium is the one most likely to break host-netns ClusterIP

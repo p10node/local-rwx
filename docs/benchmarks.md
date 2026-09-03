@@ -1,14 +1,14 @@
 # Benchmarks
 
 GATE_E_STATUS: NO_PUBLISHED_BENCHMARK
-GATE_E_REASON: the hardware offered for measurement is three virtual machines on one physical host, so the cross-node rows would never leave that host and all three "local disk" write paths would contend on one device; those are the two facts PLAN.md §3 rests on, so no number is published in this release.
+GATE_E_REASON: the hardware offered for measurement is three virtual machines on one physical host, so the cross-node rows would never leave that host and all three "local disk" write paths would contend on one device; those are the two facts agents/PLAN.md §3 rests on, so no number is published in this release.
 
 **This release publishes no performance numbers.** Not because they are unflattering
 — because they have not been measured on hardware that could support them.
 
 ## Why not
 
-`PLAN.md` §3 makes one structural argument: Longhorn's RWX data path is a strict
+`agents/PLAN.md` §3 makes one structural argument: Longhorn's RWX data path is a strict
 superset of ours, so the difference is whatever sits under the NFS server. Turning that
 argument into numbers takes a cluster where two things are true:
 

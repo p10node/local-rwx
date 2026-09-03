@@ -1,6 +1,6 @@
 # v0.3 risk status
 
-This file answers each risk in `PLAN.md` §10. “Mitigated” means a concrete control exists; it does not mean the underlying trade-off disappeared.
+This file answers each risk in `agents/PLAN.md` §10. “Mitigated” means a concrete control exists; it does not mean the underlying trade-off disappeared.
 
 | Risk                                   | Mitigated                                                                                                                                                                       | Still open                                                                                                                                                            |
 |----------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------|

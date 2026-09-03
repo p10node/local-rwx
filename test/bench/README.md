@@ -56,7 +56,7 @@ When it refuses it still runs, still prints every number, and writes them to
 The client page cache is the thing under test. `O_DIRECT` would erase the warm row entirely,
 which is the row that shows where we *do not* win. Because buffered IO makes an async queue
 depth meaningless, concurrency is expressed as parallel jobs (`--numjobs`), not `--iodepth`.
-`PLAN.md` §3 says "iodepth 1 and 32"; the number of concurrent readers is preserved, the
+`agents/PLAN.md` §3 says "iodepth 1 and 32"; the number of concurrent readers is preserved, the
 mechanism is not.
 
 ## Prerequisites on the cluster
@@ -83,5 +83,5 @@ Read the hardware line before committing it: the guard rejects `kind` and `simul
 cannot detect a description that is merely flattering. If the nodes are VMs, the line must say
 so.
 
-If the measured numbers contradict `PLAN.md` §3's predictions, correct §3 and add a §14
+If the measured numbers contradict `agents/PLAN.md` §3's predictions, correct §3 and add a §14
 changelog entry. The predictions are predictions; the table's credibility is the point.

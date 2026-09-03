@@ -232,7 +232,7 @@ The safe order is consumers, PVC/PVs, server endpoints, controller, namespaces. 
 
 A tag runs `hack/gate-e-guard.sh` before anything is built or published, and it
 fails closed. The rule it enforces is that a claim may never exceed its
-evidence — not that every release carries benchmarks. `PLAN.md` §9 puts
+evidence — not that every release carries benchmarks. `agents/PLAN.md` §9 puts
 real-hardware benchmarks after v0.3, and no CI runner can produce them anyway:
 kind runs its nodes as containers on one Docker host, so its cross-node latency
 is fiction.

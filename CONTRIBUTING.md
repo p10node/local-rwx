@@ -1,6 +1,6 @@
 # Contributing
 
-Thank you for improving local-rwx. Start by reading `PLAN.md`; its correctness rules are release blockers, not suggestions.
+Thank you for improving local-rwx. Start by reading `agents/PLAN.md`; its correctness rules are release blockers, not suggestions.
 
 ## Development
 

@@ -3,7 +3,7 @@
 Paste this whole file as the opening message to a lead agent in the repo root:
 
 ```bash
-claude "$(cat FINISH.md)"
+claude "$(cat agents/FINISH.md)"
 ```
 
 ---
@@ -14,15 +14,15 @@ it is not one an agent can pass.
 
 ## 1. Read first
 
-`PLAN.md` (the spec, authoritative) → `PROGRESS.md` (what is proven, with raw evidence) →
-`AGENT_PROMPTS.md` §0 preamble and W5 (the reviewer prompt) → `ORCHESTRATOR.md`.
+`agents/PLAN.md` (the spec, authoritative) → `agents/PROGRESS.md` (what is proven, with raw evidence) →
+`agents/AGENT_PROMPTS.md` §0 preamble and W5 (the reviewer prompt) → `agents/ORCHESTRATOR.md`.
 
 Skip the W2 and W3 build prompts. Their code exists and has shipped. Read them only to check
 scope.
 
 ## 2. Where the project actually is
 
-Evidence for every claim below is in `PROGRESS.md`. Trust it, but re-run before building on it.
+Evidence for every claim below is in `agents/PROGRESS.md`. Trust it, but re-run before building on it.
 
 - **Gate A / W0 passed.** Ganesha NFSv4.1 in a pod over hostPath, 5/5 checks including server
   restart with no `ESTALE`.
@@ -39,7 +39,7 @@ Evidence for every claim below is in `PROGRESS.md`. Trust it, but re-run before 
   that declaration instead of blocking the release.
 
 An independent W5 review of an earlier candidate returned `BLOCKED` and found four further
-release blockers. All four are fixed, each with a regression lock; `PROGRESS.md` records them
+release blockers. All four are fixed, each with a regression lock; `agents/PROGRESS.md` records them
 under "W5 findings remediated". Do not rediscover them:
 
 1. The node agent held cluster-wide `nodes: get, update, patch` and mounted host `/`. RBAC
@@ -80,7 +80,7 @@ or multi-tenancy boundary anywhere.**
 
 ## 4. Gate E — a claim gate, not a release gate
 
-Gate E enforces one rule: a claim may never exceed its evidence. `PLAN.md` §9 puts
+Gate E enforces one rule: a claim may never exceed its evidence. `agents/PLAN.md` §9 puts
 real-hardware benchmarks after v0.3, so a release that publishes no performance number needs
 no benchmark. `hack/gate-e-guard.sh` runs first in the tag release workflow, before any build
 or push, and accepts exactly two states of `docs/benchmarks.md`:
@@ -98,7 +98,7 @@ unless the cluster qualifies.
 The owner offered three hosts and confirmed they are virtual machines on **one** physical
 host. That fails both facts §3's argument rests on — the cross-node rows would never leave
 the box, and the three "one local fsync" write paths would contend on one device — so nothing
-is published. Leave `PLAN.md` §3 marked as prediction. Do not soften it into "approximate
+is published. Leave `agents/PLAN.md` §3 marked as prediction. Do not soften it into "approximate
 numbers", and do not cite a kind or single-host measurement as a benchmark.
 
 ## 5. Two open questions for the human — ask once, up front, together
@@ -122,11 +122,11 @@ numbers", and do not cite a kind or single-host measurement as a benchmark.
   input. Any change that breaks that is wrong regardless of what it adds.
 - **Nothing outward-facing without explicit human approval**: no push, no tags, no publishing
   images or charts, no creating repos. Local commits on a local branch are expected.
-- **Keep `PLAN.md` true.** Fix the plan where reality disagrees and add a line to §14 Plan
+- **Keep `agents/PLAN.md` true.** Fix the plan where reality disagrees and add a line to §14 Plan
   changelog each time.
 - Run the W5 reviewer prompt against every diff before merging it. Treat any violation of the
   seven correctness rules as a blocker.
-- Update `PROGRESS.md` after every gate so a fresh session can resume cold.
+- Update `agents/PROGRESS.md` after every gate so a fresh session can resume cold.
 
 ## 7. Definition of done
 
@@ -136,7 +136,7 @@ v0.3.0 is ready when, and only when:
 - shared and hostpath modes work with e2e output to prove it, and dedicated mode is provably
   refused by default;
 - Gate C passes on a fresh cluster, upgrade scenario included;
-- `PLAN.md` §10 risks are answered item by item against shipped behaviour;
+- `agents/PLAN.md` §10 risks are answered item by item against shipped behaviour;
 - and either real benchmark numbers are published with a committed reproduction script and
   `make gate-e` passes, or `docs/benchmarks.md` declares `NO_PUBLISHED_BENCHMARK` with a
   reason and `make gate-e` passes on that declaration instead.

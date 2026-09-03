@@ -1,6 +1,6 @@
 # Agent worker prompts
 
-Prompts to hand to implementation agents for [PLAN.md](PLAN.md). One worker = one prompt.
+Prompts to hand to implementation agents for [agents/PLAN.md](PLAN.md). One worker = one prompt.
 Every prompt is self-contained: paste **§0 Preamble + the worker's section** as a single message.
 
 Order and parallelism:
@@ -17,7 +17,7 @@ W5 review runs against every PR.
 ```text
 PROJECT: local-rwx — a Kubernetes storage provisioner giving ReadWriteMany volumes from
 local node disks, via NFS-Ganesha. Simpler than Longhorn (no replication), one step past
-local-path (which is RWO only). Repo root: the current working directory. Read PLAN.md
+local-path (which is RWO only). Repo root: the current working directory. Read agents/PLAN.md
 first and treat it as the spec; it is authoritative over your own preferences.
 
 STACK (already decided, do not relitigate):
@@ -26,7 +26,7 @@ STACK (already decided, do not relitigate):
 - In-tree `nfs` PV source. No CSI driver until M4.
 - Images ghcr.io/p10node/local-rwx-{controller,server}, multi-arch amd64 + arm64.
 
-NON-NEGOTIABLE CORRECTNESS RULES (PLAN.md §5). Violating any of these is a broken product,
+NON-NEGOTIABLE CORRECTNESS RULES (agents/PLAN.md §5). Violating any of these is a broken product,
 not a style issue:
 1. PV.spec.nfs.server MUST be the Service ClusterIP, never a DNS name — kubelet mounts from
    the host network namespace and cannot resolve cluster DNS.
@@ -106,7 +106,7 @@ measurements, and an explicit recommendation — proceed, or change the plan (sa
 ## W1 — Controller MVP (v0.1.0)
 
 ```text
-GOAL: ship M1 from PLAN.md §9. A user applies one manifest, creates a RWX PVC, and gets a
+GOAL: ship M1 from agents/PLAN.md §9. A user applies one manifest, creates a RWX PVC, and gets a
 working shared volume. Depends on W0 having passed.
 
 BUILD:
@@ -148,7 +148,7 @@ Those are W2 and W3. Keep this milestone small enough to actually finish.
 ## W2 — Packaging and release (parallel with W3)
 
 ```text
-GOAL: all three install paths from PLAN.md §7 work from a clean cluster, and a tagged
+GOAL: all three install paths from agents/PLAN.md §7 work from a clean cluster, and a tagged
 release produces everything automatically.
 
 BUILD:
@@ -176,7 +176,7 @@ DO NOT invent new configuration knobs. Expose what the controller already suppor
 
 ```text
 GOAL: complete the mode set so one StorageClass family covers the whole cluster
-(PLAN.md §4). Depends on W1.
+(agents/PLAN.md §4). Depends on W1.
 
 BUILD:
 - mode=dedicated: one Ganesha Deployment + Service per PVC, same finalizer and ClusterIP
@@ -195,7 +195,7 @@ BUILD:
 TESTS: e2e per mode; a StatefulSet with 3 replicas on hostpath mode each getting its own
 volume; dedicated-mode volumes proven isolated by NetworkPolicy.
 
-DOCS: docs/modes.md with the workload table from PLAN.md §4, and the database-on-NFS
+DOCS: docs/modes.md with the workload table from agents/PLAN.md §4, and the database-on-NFS
 warning stated plainly with the reason (WiredTiger unsupported on remote filesystems;
 Postgres/SQLite fsync and locking hazards over NFS).
 ```
@@ -203,7 +203,7 @@ Postgres/SQLite fsync and locking hazards over NFS).
 ## W4 — Benchmark harness (does not block v0.3.0)
 
 ```text
-GOAL: produce Gate E evidence — replace PLAN.md §3's hypothesis table with measured numbers,
+GOAL: produce Gate E evidence — replace agents/PLAN.md §3's hypothesis table with measured numbers,
 or correct §3 where reality disagrees. Gate E gates the CLAIM, not the release: with
 docs/benchmarks.md declaring GATE_E_STATUS: NO_PUBLISHED_BENCHMARK and a reason, v0.3.0 can
 ship carrying no performance figure at all. Run this worker only when qualifying hardware
@@ -211,7 +211,7 @@ exists. Depends on W1 + W3, both merged.
 
 STEP 0 — QUALIFY THE HARDWARE BEFORE MEASURING ANYTHING. Report and STOP if it fails.
 
-The product's central claim (PLAN.md §3) is "one local fsync" versus Longhorn's "fsync on
+The product's central claim (agents/PLAN.md §3) is "one local fsync" versus Longhorn's "fsync on
 every replica, ack = slowest one". Three things break that measurement, in order of how
 badly:
 
@@ -266,12 +266,12 @@ DELIVERABLE — it must satisfy the Gate E guard, which the tag workflow runs fi
 RULES SPECIFIC TO THIS WORKER:
 - kind is for smoke-testing the harness only. A kind result must never be written into
   docs/benchmarks.md, cited anywhere, or described as a benchmark.
-- If the hardware does not qualify, or you cannot get it, publish NOTHING: leave PLAN.md §3
+- If the hardware does not qualify, or you cannot get it, publish NOTHING: leave agents/PLAN.md §3
   marked as prediction, leave docs/benchmarks.md declaring NO_PUBLISHED_BENCHMARK with the
   reason updated to name what was actually offered, and report the absence plainly. Do not
   soften it into "approximate" or "indicative" numbers. Stopping with no numbers is a correct
   outcome here, and it does not block the release.
-- If the numbers contradict PLAN.md §3's predictions, update §3, add a §14 changelog line,
+- If the numbers contradict agents/PLAN.md §3's predictions, update §3, add a §14 changelog line,
   and say plainly that the prediction was wrong. The credibility of this project rests on
   that table being trustworthy.
 - Nothing outward-facing: no push, no tags, no publishing images or charts.
@@ -280,7 +280,7 @@ RULES SPECIFIC TO THIS WORKER:
 ## W5 — Reviewer (run per PR)
 
 ```text
-GOAL: review this PR against PLAN.md. Report findings ranked by severity; do not rewrite
+GOAL: review this PR against agents/PLAN.md. Report findings ranked by severity; do not rewrite
 the code unless asked.
 
 CHECK IN THIS ORDER:
