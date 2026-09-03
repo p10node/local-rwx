@@ -1,8 +1,12 @@
 # local-rwx
 
-`local-rwx` provisions Kubernetes `ReadWriteMany` volumes from a node's local disk through NFS-Ganesha. It deliberately does not replicate data.
+> **⚠️ Pre-release — do not install in production.**
+> No tag, image, or chart has been published. Only kind and one k3s cluster have recorded evidence;
+> every other distro and CNI row is untested, and data lives on one node with no replication or failover.
+> Try it on a lab or staging cluster, run `make e2e`, and test with us: bugs, distro/CNI results, and
+> real-hardware findings are what move this to a release. See `docs/support.md` for what is and is not covered.
 
-> Pre-release: the manifests and images are not published yet. Use `make e2e` for the reproducible local installation and acceptance test.
+`local-rwx` provisions Kubernetes `ReadWriteMany` volumes from a node's local disk through NFS-Ganesha. It deliberately does not replicate data.
 
 ## Pick the right storage
 
