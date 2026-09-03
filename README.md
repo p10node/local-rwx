@@ -1,7 +1,7 @@
 # local-rwx
 
 > **⚠️ Pre-release — do not install in production.**
-> No tag, image, or chart has been published. Only kind and one k3s cluster have recorded evidence;
+> v0.3.0 is the first public candidate. Only kind and one k3s cluster have recorded evidence;
 > every other distro and CNI row is untested, and data lives on one node with no replication or failover.
 > Try it on a lab or staging cluster, run `make e2e`, and test with us: bugs, distro/CNI results, and
 > real-hardware findings are what move this to a release. See `docs/support.md` for what is and is not covered.
@@ -23,10 +23,17 @@ Use local-rwx when several pods need the same files and node-loss recovery can c
 
 ## Quickstart
 
-local-rwx v0.3.0 targets Kubernetes 1.35, 1.36, and 1.37; the release support claim is made only after all three CI matrix jobs pass. Helm and the controller reject versions below 1.35. Every eligible node must have `mount.nfs` (`nfs-common` on Debian/Ubuntu or `nfs-utils` on RHEL/Fedora); the installed agent reports an actionable Warning when it is missing. Once release images exist:
+local-rwx v0.3.0 targets Kubernetes 1.35, 1.36, and 1.37; the release support claim is made only after all three CI matrix jobs pass. Helm and the controller reject versions below 1.35. Every eligible node must have `mount.nfs` (`nfs-common` on Debian/Ubuntu or `nfs-utils` on RHEL/Fedora); the installed agent reports an actionable Warning when it is missing.
+
+One command installs the pinned release:
 
 ```sh
-kubectl apply -f deploy/manifest/local-rwx.yaml
+kubectl apply -f https://raw.githubusercontent.com/p10node/local-rwx/v0.3.0/deploy/manifest/local-rwx.yaml
+```
+
+The same manifest is attached to every GitHub release, and a Helm chart is published to `oci://ghcr.io/p10node/charts/local-rwx`. Then create a volume:
+
+```sh
 kubectl apply -f - <<'YAML'
 apiVersion: v1
 kind: PersistentVolumeClaim
