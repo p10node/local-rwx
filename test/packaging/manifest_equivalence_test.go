@@ -24,7 +24,7 @@ func TestHelmDefaultsMatchGeneratedManifest(t *testing.T) {
 		t.Skip("helm is not installed")
 	}
 	root := repositoryRoot(t)
-	cmd := exec.Command(helm, "template", "local-rwx", filepath.Join(root, "charts/local-rwx"))
+	cmd := exec.Command(helm, "template", "local-rwx", filepath.Join(root, "charts/local-rwx"), "--kube-version", "v1.35.0")
 	rendered, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("helm template: %v\n%s", err, rendered)
