@@ -1,12 +1,11 @@
 # Progress
 
 ## Decisions
-- 2026-09-01 name = local-rwx (provisional lead decision after human-response timeout)
-- **2026-09-03 name confirmed by the owner: `local-rwx`.** It was already the name in code, so
-  nothing changes: module path `github.com/p10node/local-rwx`, images
-  `ghcr.io/p10node/local-rwx-{controller,server}`, StorageClasses `local-rwx` and
-  `local-rwx-hostpath`, API group `local-rwx.p10node.io`. `local-pwx` is dropped.
-- Go module = `github.com/p10node/local-rwx`
+- Name = `local-rwx`. Proposed 2026-09-01, confirmed by the owner 2026-09-03. It fixes the
+  module path `github.com/p10node/local-rwx`, the images
+  `ghcr.io/p10node/local-rwx-{controller,server}`, the StorageClasses `local-rwx` and
+  `local-rwx-hostpath`, and the API group `local-rwx.p10node.io`. Under §12 those are now a
+  compatibility boundary: changing one strands existing volumes.
 - M0 corrected the Pod Security assumption: server namespaces require PSS `privileged`
   enforcement (or exemption), while server containers remain explicitly non-privileged.
 - Shared-mode export FSID is generated once and persisted on the backing hostPath; only
@@ -21,8 +20,8 @@
   - `go version` → `go1.27.1 darwin/arm64`
 - [x] Gate A — W0 merged; 5/5 required checks passed after merge; final W5 APPROVED
 - [x] Gate B — W1 controller MVP merged; merged-main static, multi-arch, and kind e2e passed; final W5 APPROVED
-- [x] Gate C — re-run 2026-09-03 on the post-rescan candidate; all four packaging scenarios
-  passed, including the pinned v0.1.0 to v0.3.0 upgrade
+- [x] Gate C — re-run 2026-09-03 on the final candidate, after the preflight fixes; all four
+  packaging scenarios passed, including the pinned v0.1.0 to v0.3.0 upgrade
 - [ ] Gate D — descoped 2026-09-02: dedicated mode left the supported v0.3.0 surface, so the
   isolation suite is opt-in and non-gating; the remaining non-isolation checks move into Gate C
 - [x] Gate E — answered 2026-09-03: no benchmark is published, because the hardware offered is
@@ -30,12 +29,14 @@
   on the committed `NO_PUBLISHED_BENCHMARK` declaration
 
 ## Open questions for the human
-- ~~Confirm final name `local-rwx` versus `local-pwx`.~~ Answered 2026-09-03: `local-rwx`.
-  Nothing in the tree changes; the name was never `local-pwx` anywhere but the mockup.
-- ~~Is a real Kubernetes cluster with at least three physical nodes available for Gate E?~~
-  Answered 2026-09-03: the hosts offered are three virtual machines on **one** physical host,
-  so no benchmark is published and `docs/benchmarks.md` records that reason. Ask again only if
-  three distinct machines appear; the release no longer waits on it.
+
+None.
+
+Both questions this file used to carry were answered on 2026-09-03 and are recorded where they
+now belong: the name in Decisions above, and the benchmark hardware in `docs/benchmarks.md`,
+whose `GATE_E_REASON` states that the offered hosts were three virtual machines on one physical
+host. Ask about hardware again only if three distinct machines appear; the release does not
+wait on it.
 
 ## Known issues
 - The server entrypoint suppresses Debian Ganesha 4.3 optional D-Bus, Kerberos, and rpcbind
@@ -275,7 +276,7 @@ What this does not change: portable per-volume authorization still needs an auth
 an explicitly CNI-specific pre-DNAT backend with its own conformance matrix. Neither exists, and
 neither is promised in v0.3.0.
 
-Still open after this decision:
+Still open *at the time of this 2026-09-02 decision* — both closed on 2026-09-03, see below:
 
 - Gate C must be re-run on the final candidate; its recorded evidence is stale.
 - Gate E still requires authorized physical hardware and is owner-only.
