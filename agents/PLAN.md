@@ -416,10 +416,10 @@ multi-tenancy, you want a storage system with real authentication.*
 
 ## 6. Components
 
-| Name                   | Kind                           | Job                                                                                  |
-|------------------------|--------------------------------|--------------------------------------------------------------------------------------|
-| `local-rwx-controller` | Deployment (1, leader-elected) | watch PVC, provision/delete, manage server pods, create PV                           |
-| `local-rwx-server`     | Deployment per node or per PVC | nfs-ganesha v4.1 (:2049 only), hostPath backing dir, PDB + `system-cluster-critical` |
+| Name                   | Kind                             | Job                                                                                  |
+|------------------------|----------------------------------|--------------------------------------------------------------------------------------|
+| `local-rwx-controller` | Deployment (1, leader-elected)   | watch PVC, provision/delete, manage server pods, create PV                           |
+| `local-rwx-server`     | Deployment per node or per PVC   | nfs-ganesha v4.1 (:2049 only), hostPath backing dir, PDB + `system-cluster-critical` |
 | `local-rwx-agent`      | DaemonSet (installed by default) | preflight (`mount.nfs`), free-space reporting                                        |
 
 Images: `ghcr.io/p10node/local-rwx-controller`, `ghcr.io/p10node/local-rwx-server` — multi-arch `linux/amd64,linux/arm64`.

@@ -474,13 +474,13 @@ git diff --check                  clean
 
 #### Gate state after the rescan
 
-| Gate | State                                                                                       |
-|------|---------------------------------------------------------------------------------------------|
-| A    | PASS (W0, historical)                                                                       |
-| B    | PASS (W1, historical)                                                                       |
-| C    | STALE — source changed; re-run required on this candidate                                   |
-| D    | descoped — dedicated mode left the supported surface; refusal asserted by e2e                |
-| E    | BLOCKED — hardware offered by the owner is not reachable yet (sshd is not listening on it)  |
+| Gate | State                                                                                      |
+|------|--------------------------------------------------------------------------------------------|
+| A    | PASS (W0, historical)                                                                      |
+| B    | PASS (W1, historical)                                                                      |
+| C    | STALE — source changed; re-run required on this candidate                                  |
+| D    | descoped — dedicated mode left the supported surface; refusal asserted by e2e              |
+| E    | BLOCKED — hardware offered by the owner is not reachable yet (sshd is not listening on it) |
 
 **Superseded by the sections below.** Re-running the lifecycle e2e on this candidate found
 two further defects, and the owner answered the Gate E hardware question.
@@ -660,12 +660,12 @@ GENERATION_FINGERPRINT=e5b576226c00574526bc47681abf850d358556a30ef629e80d4a8d492
 ### Release state — 2026-09-03
 
 | Gate | State                                                                                    |
-|------|--------------------------------------------------------------------------------------------|
+|------|------------------------------------------------------------------------------------------|
 | A    | PASS (W0, historical)                                                                    |
 | B    | PASS (W1, historical)                                                                    |
-| C    | PASS — re-run on this candidate, four scenarios incl. the v0.1.0 to v0.3.0 upgrade        |
-| D    | descoped — dedicated mode left the supported surface; refusal asserted by e2e             |
-| E    | PASS as a claim gate — no benchmark published, reason committed, no perf figure anywhere  |
+| C    | PASS — re-run on this candidate, four scenarios incl. the v0.1.0 to v0.3.0 upgrade       |
+| D    | descoped — dedicated mode left the supported surface; refusal asserted by e2e            |
+| E    | PASS as a claim gate — no benchmark published, reason committed, no perf figure anywhere |
 
 No technical gate blocks a v0.3.0 tag any more. What remains is a decision, not a test: the
 project name was still recorded as a provisional lead decision at the time this table was
@@ -867,12 +867,12 @@ outside `.tmp/`.
 ### Release state — 2026-09-03, after real-hardware testing
 
 | Gate | State                                                                                      |
-|------|----------------------------------------------------------------------------------------------|
+|------|--------------------------------------------------------------------------------------------|
 | A    | PASS (W0, historical)                                                                      |
 | B    | PASS (W1, historical)                                                                      |
-| C    | PASS — four packaging scenarios on this candidate, incl. the v0.1.0 to v0.3.0 upgrade       |
-| D    | descoped — dedicated mode left the supported surface; refusal asserted by e2e               |
-| E    | PASS as a claim gate — no benchmark published, and the refusal is now measured, not argued  |
+| C    | PASS — four packaging scenarios on this candidate, incl. the v0.1.0 to v0.3.0 upgrade      |
+| D    | descoped — dedicated mode left the supported surface; refusal asserted by e2e              |
+| E    | PASS as a claim gate — no benchmark published, and the refusal is now measured, not argued |
 
 The k3s row of `agents/PLAN.md` §12's distribution matrix has recorded evidence for the first time.
 Every other row stays open.
@@ -922,10 +922,10 @@ StorageClasses, and the API group. `agents/PLAN.md` §10's naming risk is closed
 compatibility boundary now covers it — renaming any of those after a release strands existing
 volumes, so it is a breaking change, not a rebrand.
 
-| Gate | State                                                                                     |
-|------|---------------------------------------------------------------------------------------------|
-| A    | PASS (W0, historical)                                                                     |
-| B    | PASS (W1, historical)                                                                     |
+| Gate | State                                                                                      |
+|------|--------------------------------------------------------------------------------------------|
+| A    | PASS (W0, historical)                                                                      |
+| B    | PASS (W1, historical)                                                                      |
 | C    | PASS — four packaging scenarios on the final candidate, incl. the v0.1.0 to v0.3.0 upgrade |
 | D    | descoped — dedicated mode left the supported surface; refusal asserted by e2e              |
 | E    | PASS as a claim gate — no benchmark published, and the refusal is measured                 |
