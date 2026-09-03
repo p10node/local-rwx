@@ -52,9 +52,9 @@ a `README.md` stub, and a `PROGRESS.md` (see §7). Commit that as the first comm
 
 **Two things need a human answer before you go far. Ask once, up front, together:**
 
-1. **The name.** The directory says `local-rwx`; the mockup says `@p10node/local-pwx`.
-   This decides the Go module path, image names, the StorageClass name, and the API group
-   `local-rwx.p10node.io`. Renaming after the first release is expensive. Get it decided now.
+1. ~~**The name.**~~ Decided 2026-09-03: `local-rwx`, which the code already used. It fixes the
+   Go module path, image names, the StorageClass names, and the API group
+   `local-rwx.p10node.io`; renaming after the first release would be expensive.
 2. **Real hardware for benchmarks (Gate E).** kind runs every "node" as a container on one
    Docker VM, so cross-node latency there is fiction. Correctness testing on kind is fine;
    published numbers need a real multi-node cluster. Ask whether one is available.

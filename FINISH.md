@@ -103,10 +103,9 @@ numbers", and do not cite a kind or single-host measurement as a benchmark.
 
 ## 5. Two open questions for the human — ask once, up front, together
 
-1. **Confirm the name.** `PROGRESS.md` records `local-rwx` as a provisional lead decision after
-   a timeout; the mockup says `@p10node/local-pwx`. It sets the module path, image names,
-   StorageClass names and the `local-rwx.p10node.io` API group. Confirm before anything is
-   published — renaming after a release strands users.
+1. ~~**Confirm the name.**~~ Answered 2026-09-03: `local-rwx`, which is what the code already
+   used. Treat it as a compatibility boundary from here: the module path, image names, both
+   StorageClass names and the `local-rwx.p10node.io` API group are now fixed.
 2. **Is a real ≥3-node physical cluster available for Gate E?** Answered: no — the hosts
    offered are three VMs on one physical host. Ask again only if that changes; the release
    does not wait on it.

@@ -512,7 +512,7 @@ maintained item by item in `docs/risks.md`.
 - **Thin differentiation** — a competent team could fold `shared` mode into the sigs ganesha
   provisioner. Defence is polish + maintenance speed + docs, so treat release cadence and
   issue response as features, not chores.
-- **Name**: dir is `local-rwx`, the mockup says `@p10node/local-pwx`. Pick one before the first tag — renaming a StorageClass and an image path after release is expensive.
+- **Name**: settled. `local-rwx`, confirmed 2026-09-03 (§14). It was already the name in code, so the risk closed without a migration; renaming a StorageClass or an image path after release would have been expensive.
 
 ## 11. Docs (ship with v0.1.0)
 
@@ -725,3 +725,10 @@ Reality corrects the plan; the plan does not get to be wrong quietly.
   can see through a hypervisor's virtual network, so co-location stays an operator assertion in
   `GATE_E_HARDWARE`, which `hack/gate-e-guard.sh` rejects when it names a single host.
   `test/bench/README.md` no longer implies the round-trip check proves anything more.
+- **2026-09-03, name confirmed** — the owner settled §10's open naming risk on `local-rwx`. It
+  was already the name everywhere in the tree, so the decision costs nothing and changes no
+  byte: module path `github.com/p10node/local-rwx`, images
+  `ghcr.io/p10node/local-rwx-{controller,server}`, StorageClasses `local-rwx` and
+  `local-rwx-hostpath`, API group `local-rwx.p10node.io`. From here it is a compatibility
+  boundary under §12 like `PV.spec.nfs`: renaming any of those strands existing volumes and
+  would be a breaking release, not a rebrand.

@@ -1,7 +1,11 @@
 # Progress
 
 ## Decisions
-- 2026-09-01 name = local-rwx (provisional lead decision after human-response timeout; confirmation remains open)
+- 2026-09-01 name = local-rwx (provisional lead decision after human-response timeout)
+- **2026-09-03 name confirmed by the owner: `local-rwx`.** It was already the name in code, so
+  nothing changes: module path `github.com/p10node/local-rwx`, images
+  `ghcr.io/p10node/local-rwx-{controller,server}`, StorageClasses `local-rwx` and
+  `local-rwx-hostpath`, API group `local-rwx.p10node.io`. `local-pwx` is dropped.
 - Go module = `github.com/p10node/local-rwx`
 - M0 corrected the Pod Security assumption: server namespaces require PSS `privileged`
   enforcement (or exemption), while server containers remain explicitly non-privileged.
@@ -26,9 +30,8 @@
   on the committed `NO_PUBLISHED_BENCHMARK` declaration
 
 ## Open questions for the human
-- Confirm final name `local-rwx` (recommended) versus `local-pwx`. Still open, and still the
-  one thing that must be settled before anything is published: it fixes the Go module path,
-  image names, both StorageClass names, and the `local-rwx.p10node.io` API group.
+- ~~Confirm final name `local-rwx` versus `local-pwx`.~~ Answered 2026-09-03: `local-rwx`.
+  Nothing in the tree changes; the name was never `local-pwx` anywhere but the mockup.
 - ~~Is a real Kubernetes cluster with at least three physical nodes available for Gate E?~~
   Answered 2026-09-03: the hosts offered are three virtual machines on **one** physical host,
   so no benchmark is published and `docs/benchmarks.md` records that reason. Ask again only if
@@ -664,9 +667,8 @@ GENERATION_FINGERPRINT=e5b576226c00574526bc47681abf850d358556a30ef629e80d4a8d492
 | E    | PASS as a claim gate — no benchmark published, reason committed, no perf figure anywhere  |
 
 No technical gate blocks a v0.3.0 tag any more. What remains is a decision, not a test: the
-project name is still recorded as a provisional lead decision, and it fixes the Go module path,
-both image names, both StorageClass names, and the `local-rwx.p10node.io` API group. Confirm it
-before anything is published; renaming after a release strands users.
+project name was still recorded as a provisional lead decision at the time this table was
+written. It was confirmed as `local-rwx` on 2026-09-03.
 
 No commit beyond the local branch, and no tag, image, chart, or release has been published.
 
@@ -874,8 +876,8 @@ outside `.tmp/`.
 The k3s row of `PLAN.md` §12's distribution matrix has recorded evidence for the first time.
 Every other row stays open.
 
-Still not a test but a decision: the project name remains provisional and fixes the module
-path, both image names, both StorageClass names, and the API group.
+The project name was confirmed as `local-rwx` on 2026-09-03, which was the last open
+decision.
 
 No commit beyond the local branch, and no tag, image, chart, or release has been published.
 
@@ -910,3 +912,29 @@ first run.
 Static gates on the same tree: `gofmt` clean, `go vet` PASS, `go test ./...` PASS,
 `golangci-lint run ./...` 0 issues, `helm lint` PASS, `make gate-e` `GATE_E_NO_CLAIM_PASS`,
 `make verify` no diff.
+
+### Name confirmed, and what is left — 2026-09-03
+
+The owner confirmed `local-rwx`. That was the last item on this file's open-questions list, and
+it required no change: the name was already used by the module path, both images, both
+StorageClasses, and the API group. `PLAN.md` §10's naming risk is closed and §12's
+compatibility boundary now covers it — renaming any of those after a release strands existing
+volumes, so it is a breaking change, not a rebrand.
+
+| Gate | State                                                                                     |
+|------|---------------------------------------------------------------------------------------------|
+| A    | PASS (W0, historical)                                                                     |
+| B    | PASS (W1, historical)                                                                     |
+| C    | PASS — four packaging scenarios on the final candidate, incl. the v0.1.0 to v0.3.0 upgrade |
+| D    | descoped — dedicated mode left the supported surface; refusal asserted by e2e              |
+| E    | PASS as a claim gate — no benchmark published, and the refusal is measured                 |
+
+Open questions: none.
+
+**Nothing has been published.** No tag, no image, no chart, no push; every commit is local.
+`.github/workflows/release.yaml` runs on a `v*` tag and would build multi-arch images, sign
+them with cosign, push the chart to GHCR, and create a GitHub release. That is an outward-facing
+action nobody has authorized, so it has not been taken. A release now would need, in order: a
+decision to publish, `git push` of the branch, and `git tag v0.3.0 && git push --tags`, with
+the tag matching `charts/local-rwx/Chart.yaml` — the workflow rejects a mismatch, and
+`hack/gate-e-guard.sh` runs before anything is built.
