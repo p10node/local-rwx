@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strconv"
 
@@ -98,10 +99,12 @@ func (e *Ensurer) reconcileServerImage(ctx context.Context, name string, recorde
 		if err != nil {
 			return err
 		}
+		beforeValidation := deployment.DeepCopy()
 		if err := e.validateEndpointForImageUpgrade(ctx, deployment, recorded); err != nil {
 			return err
 		}
-		if deployment.Spec.Template.Spec.Containers[0].Image == e.image {
+		migrated := !reflect.DeepEqual(beforeValidation.Spec, deployment.Spec)
+		if deployment.Spec.Template.Spec.Containers[0].Image == e.image && !migrated {
 			return nil
 		}
 		deployment.Spec.Template.Spec.Containers[0].Image = e.image
